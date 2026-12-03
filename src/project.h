@@ -12,6 +12,8 @@ typedef struct {
     int pose_bone_count;
     Vec3 *pos_delta;
     Quat *rot_delta;
+    int  *ik_target_obj;
+    int  *ik_chain_len;
 } SnapObj;
 
 typedef struct {
@@ -22,6 +24,8 @@ typedef struct {
     int selected_bone;
     SnapObj *objs;
     float *terrain_heights;
+    uint8_t *grass_density;
+    uint8_t *tree_density;
     float sun_elevation;
     float sun_azimuth;
     bool clouds_enabled;

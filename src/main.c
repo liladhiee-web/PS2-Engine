@@ -169,10 +169,12 @@ static void sync_bone_gizmo_proxy(const SceneObject *sel, const BonePose *pose,
   g_bone_gizmo_scene.objs[0].visible = true;
 }
 
-static void draw_world_geometry(bool wireframe, const Mat4 *world_mats,
+static void draw_world_geometry(bool wireframe, bool depth_only, const Mat4 *world_mats,
                                 const Frustum *frustum) {
   if (g_scene.count > 0 && g_scene.objs[0].visible) {
     terrain_draw(&g_terrain, g_cam.target, wireframe);
+    terrain_draw_grass(&g_terrain, wireframe, depth_only);
+    terrain_draw_trees(&g_terrain, wireframe, depth_only);
   }
 
   for (int i = 0; i < g_scene.count; i++) {
@@ -222,9 +224,15 @@ static void render_scene_3d(int vx, int vy_top, int vw, int vh, Mat4 view,
   bool have_shadows = sky_shadow_begin(&g_sky, g_cam.target);
   if (have_shadows) {
     Frustum shad_frustum = frustum_from_vp(g_sky.light_vp);
-    draw_world_geometry(false, world_mats, &shad_frustum);
+    draw_world_geometry(false, true, world_mats, &shad_frustum);
     sky_shadow_end(&g_sky);
   }
+
+  /* Clear full window first so no stale or low-res pixels ever leak */
+  glDisable(GL_SCISSOR_TEST);
+  glViewport(0, 0, g_ui.win_w, g_ui.win_h);
+  glClearColor(0.08f, 0.09f, 0.11f, 1.0f);
+  glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
   /* OpenGL glViewport uses bottom-left origin */
   int gl_y = g_ui.win_h - (vy_top + vh);
@@ -264,7 +272,7 @@ static void render_scene_3d(int vx, int vy_top, int vw, int vh, Mat4 view,
 
   /* 2. Pass A: Sky Ambient & Hemisphere Fill + Fog */
   sky_setup_ambient_pass(&g_sky);
-  draw_world_geometry(g_settings.wireframe, world_mats, &cam_frustum);
+  draw_world_geometry(g_settings.wireframe, false, world_mats, &cam_frustum);
 
   /* 3. Pass B: Direct Sunlight Masked by Shadow Map */
   if (have_shadows) {
@@ -275,7 +283,7 @@ static void render_scene_3d(int vx, int vy_top, int vw, int vh, Mat4 view,
 
     sky_setup_sun_pass(&g_sky);
     sky_shadow_bind_unit1(&g_sky, view);
-    draw_world_geometry(g_settings.wireframe, world_mats, &cam_frustum);
+    draw_world_geometry(g_settings.wireframe, false, world_mats, &cam_frustum);
     sky_shadow_unbind_unit1(&g_sky);
 
     glDisable(GL_BLEND);
@@ -383,6 +391,25 @@ static void render_scene_3d(int vx, int vy_top, int vw, int vh, Mat4 view,
                        g_settings.hover_bone, g_settings.ik_chain_len);
       }
 
+      /* Draw active IK target tethers involving selected character or target object */
+      for (int ri = 0; ri < g_scene.count; ri++) {
+        SceneObject *ro = &g_scene.objs[ri];
+        if (!ro->visible || !ro->pose) continue;
+        const Mesh *rm = mesh_resolve(ro->shape, ro->custom_mesh_id);
+        if (!rm || !rm->skel) continue;
+        Mat4 rw = scene_world_matrix(&g_scene, ri);
+        for (int b = 0; b < rm->skel->count; b++) {
+          int tgt = ro->pose->ik_target_obj[b];
+          if (tgt >= 0 && tgt < g_scene.count &&
+              (ri == g_scene.selected || tgt == g_scene.selected)) {
+            Mat4 bw = m4_mul(rw, ro->pose->bone_model[b]);
+            Mat4 tw = scene_world_matrix(&g_scene, tgt);
+            rig_draw_ik_tether(v3(bw.m[12], bw.m[13], bw.m[14]),
+                               v3(tw.m[12], tw.m[13], tw.m[14]));
+          }
+        }
+      }
+
       if (is_rigged && g_settings.pose_mode && g_settings.selected_bone >= 0 &&
           g_settings.selected_bone < sel_m->skel->count) {
         if (g_gizmo.mode != GIZMO_NONE && g_gizmo.mode != GIZMO_SCALE) {
@@ -404,10 +431,74 @@ static void render_scene_3d(int vx, int vy_top, int vw, int vh, Mat4 view,
   glViewport(0, 0, g_ui.win_w, g_ui.win_h);
 }
 
+static bool add_anim_to_selected(HWND hwnd, const char *anim_path) {
+  if (g_scene.selected < 0 || g_scene.selected >= g_scene.count)
+    return false;
+  SceneObject *o = &g_scene.objs[g_scene.selected];
+  const Mesh *m = mesh_resolve(o->shape, o->custom_mesh_id);
+  if (!o->pose || !m || !m->skel || m->skel->count <= 0)
+    return false;
+
+  int first_new = mesh_add_anim_file(o->shape, o->custom_mesh_id, anim_path);
+  if (first_new < 0)
+    return false;
+
+  o->anim.clip_idx = first_new;
+  o->anim.time = 0.0f;
+  o->anim.loop = true;
+  if (o->anim.speed <= 0.0f)
+    o->anim.speed = 1.0f;
+  o->anim.playing = true;
+  if (first_new < m->anims.count) {
+    anim_sample_clip(&m->anims.clips[first_new], m->skel, m->norm_scale, 0.0f,
+                     o->pose);
+  }
+  (void)hwnd;
+  return true;
+}
+
+static void open_anim_dialog(HWND hwnd) {
+  if (g_scene.selected < 0 || g_scene.selected >= g_scene.count)
+    return;
+  SceneObject *o = &g_scene.objs[g_scene.selected];
+  const Mesh *m = mesh_resolve(o->shape, o->custom_mesh_id);
+  if (!o->pose || !m || !m->skel) {
+    MessageBoxA(hwnd, "Select a rigged character first to add animations.",
+                "Add Animation", MB_OK | MB_ICONINFORMATION);
+    return;
+  }
+
+  char file_buf[MAX_PATH] = {0};
+  OPENFILENAMEA ofn;
+  memset(&ofn, 0, sizeof(ofn));
+  ofn.lStructSize = sizeof(ofn);
+  ofn.hwndOwner = hwnd;
+  ofn.lpstrFilter = "Animations (*.fbx;*.glb;*.ps2anim)\0*.fbx;*.glb;*.ps2anim\0"
+                    "Autodesk FBX (*.fbx)\0*.fbx\0glTF Binary (*.glb)\0*.glb\0"
+                    "PS2 Anim (*.ps2anim)\0*.ps2anim\0All Files (*.*)\0*.*\0";
+  ofn.lpstrFile = file_buf;
+  ofn.nMaxFile = sizeof(file_buf);
+  ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+  ofn.lpstrTitle = "Add Character Animation File";
+
+  if (GetOpenFileNameA(&ofn)) {
+    if (!add_anim_to_selected(hwnd, file_buf)) {
+      MessageBoxA(hwnd,
+                  "No animation tracks found in file.\nSupported: Binary FBX "
+                  "(.fbx), GLB (.glb), PS2 Anim (.ps2anim).",
+                  "Animation Load Error", MB_OK | MB_ICONWARNING);
+    }
+  }
+}
+
 static void import_model_from_path(HWND hwnd, const char *path) {
   char name[48] = {0};
   int cid = mesh_import_file(path, name, sizeof(name));
   if (cid < 0) {
+    /* If user dropped an animation-only FBX/GLB while a rigged character is selected, load it as animation */
+    if (add_anim_to_selected(hwnd, path)) {
+      return;
+    }
     MessageBoxA(hwnd,
                 "Could not import 3D model.\nSupported formats: GLB (.glb), "
                 "FBX (.fbx), OBJ (.obj), STL (.stl).",
@@ -837,6 +928,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam,
         g_settings.import_model_req = true;
       }
       break;
+    case VK_SPACE: {
+      SceneObject *so = NULL;
+      const Mesh *sm = NULL;
+      if (get_selected_rig(&so, &sm, NULL) && sm->anims.count > 0) {
+        if (so->anim.clip_idx < 0 || so->anim.clip_idx >= sm->anims.count)
+          so->anim.clip_idx = 0;
+        so->anim.playing = !so->anim.playing;
+      }
+      break;
+    }
     case 'F':
       g_settings.frame_sel_req = true;
       break;
@@ -880,6 +981,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam,
       if (DragQueryFileA(hdrop, i, path, sizeof(path))) {
         if (str_ends_ci(path, ".ps2scene")) {
           load_project_from_path(hwnd, path);
+        } else if (str_ends_ci(path, ".ps2anim")) {
+          if (!add_anim_to_selected(hwnd, path)) {
+            MessageBoxA(hwnd, "Select a rigged character first to load .ps2anim.",
+                        "Animation Load", MB_OK | MB_ICONINFORMATION);
+          }
         } else if (is_image_file(path)) {
           apply_texture_to_selected(hwnd, path);
         } else {
@@ -1012,6 +1118,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
       g_settings.load_tex_req = false;
       open_texture_dialog(hwnd);
     }
+    if (g_settings.add_anim_req) {
+      g_settings.add_anim_req = false;
+      open_anim_dialog(hwnd);
+    }
     if (g_settings.frame_sel_req) {
       if (g_scene.selected >= 0 && g_scene.selected < g_scene.count) {
         Mat4 w = scene_world_matrix(&g_scene, g_scene.selected);
@@ -1079,33 +1189,35 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
                 handled = true;
               }
             }
-            if (!handled) {
-              int pb = rig_pick_bone(rig_mesh->skel, rig_obj->pose, rig_world,
-                                     g_ui.mx, g_ui.my, (float)vx, (float)vy,
-                                     (float)vw, (float)vh, view, proj);
-              if (pb >= 0) {
-                g_settings.selected_bone = pb;
-                g_bone_direct_ik = true;
-                Mat4 bw = m4_mul(rig_world, rig_obj->pose->bone_model[pb]);
-                Vec3 wpos = v3(bw.m[12], bw.m[13], bw.m[14]);
-                g_ik_plane_origin = wpos;
-                g_ik_plane_normal = v3_norm(v3_sub(cam_pos, wpos));
-                float t_hit = 0.0f;
-                if (ray_plane_intersect(r, g_ik_plane_origin, g_ik_plane_normal,
-                                        &t_hit)) {
-                  Vec3 hit_pt = v3_add(r.origin, v3_scale(r.dir, t_hit));
-                  g_ik_drag_offset = v3_sub(wpos, hit_pt);
-                } else {
-                  g_ik_drag_offset = v3(0, 0, 0);
-                }
-                handled = true;
-              }
-            }
           } else if (g_scene.selected >= 0 &&
                      g_scene.selected < g_scene.count && !sel_perm) {
             handled = gizmo_begin_drag(
                 &g_gizmo, &g_scene, g_scene.selected, cam_pos, g_ui.mx, g_ui.my,
                 (float)vx, (float)vy, (float)vw, (float)vh, view, proj);
+          }
+          if (!handled && is_rigged && (pose_active || g_settings.show_bones)) {
+            int pb = rig_pick_bone(rig_mesh->skel, rig_obj->pose, rig_world,
+                                   g_ui.mx, g_ui.my, (float)vx, (float)vy,
+                                   (float)vw, (float)vh, view, proj);
+            if (pb >= 0) {
+              g_settings.pose_mode = true;
+              g_settings.show_bones = true;
+              g_settings.selected_bone = pb;
+              g_bone_direct_ik = true;
+              Mat4 bw = m4_mul(rig_world, rig_obj->pose->bone_model[pb]);
+              Vec3 wpos = v3(bw.m[12], bw.m[13], bw.m[14]);
+              g_ik_plane_origin = wpos;
+              g_ik_plane_normal = v3_norm(v3_sub(cam_pos, wpos));
+              float t_hit = 0.0f;
+              if (ray_plane_intersect(r, g_ik_plane_origin, g_ik_plane_normal,
+                                      &t_hit)) {
+                Vec3 hit_pt = v3_add(r.origin, v3_scale(r.dir, t_hit));
+                g_ik_drag_offset = v3_sub(wpos, hit_pt);
+              } else {
+                g_ik_drag_offset = v3(0, 0, 0);
+              }
+              handled = true;
+            }
           }
 
           if (!handled) {
@@ -1180,9 +1292,19 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
                                 &t_hit)) {
           Vec3 hit_pt = v3_add(r.origin, v3_scale(r.dir, t_hit));
           Vec3 target_w = v3_add(hit_pt, g_ik_drag_offset);
+          int sb = g_settings.selected_bone;
+          int pinned_tgt = rig_obj->pose->ik_target_obj[sb];
+          if (pinned_tgt >= 0 && pinned_tgt < g_scene.count && !g_scene.objs[pinned_tgt].permanent) {
+            Mat4 pw = scene_parent_world_matrix(&g_scene, pinned_tgt);
+            Mat4 inv_p;
+            if (m4_inverse(pw, &inv_p)) {
+              g_scene.objs[pinned_tgt].pos = m4_mul_point(inv_p, target_w);
+            } else {
+              g_scene.objs[pinned_tgt].pos = target_w;
+            }
+          }
           pose_solve_ik(rig_mesh->skel, rig_obj->pose, rig_world,
-                        g_settings.selected_bone, target_w,
-                        g_settings.ik_chain_len);
+                        sb, target_w, g_settings.ik_chain_len);
         }
       } else {
         g_bone_direct_ik = false;
@@ -1199,9 +1321,19 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
                           (float)vx, (float)vy, (float)vw, (float)vh, view,
                           proj);
         if (g_gizmo.mode == GIZMO_TRANSLATE) {
+          Vec3 tgt_w = g_bone_gizmo_scene.objs[0].pos;
+          int pinned_tgt = rig_obj->pose->ik_target_obj[g_bone_fk_idx];
+          if (pinned_tgt >= 0 && pinned_tgt < g_scene.count && !g_scene.objs[pinned_tgt].permanent) {
+            Mat4 pw = scene_parent_world_matrix(&g_scene, pinned_tgt);
+            Mat4 inv_p;
+            if (m4_inverse(pw, &inv_p)) {
+              g_scene.objs[pinned_tgt].pos = m4_mul_point(inv_p, tgt_w);
+            } else {
+              g_scene.objs[pinned_tgt].pos = tgt_w;
+            }
+          }
           pose_solve_ik(rig_mesh->skel, rig_obj->pose, rig_world, g_bone_fk_idx,
-                        g_bone_gizmo_scene.objs[0].pos,
-                        g_settings.ik_chain_len);
+                        tgt_w, g_settings.ik_chain_len);
         } else if (g_gizmo.mode == GIZMO_ROTATE) {
           float deg = 0.0f;
           if (g_gizmo.active_axis == GIZMO_AXIS_X)
@@ -1246,6 +1378,12 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
       }
     }
 
+    /* Advance character skeletal animations, solve IK pins, update 3D wind foliage */
+    scene_update_animations(&g_scene, dt);
+    scene_update_ik_constraints(&g_scene);
+    terrain_update_grass(&g_terrain, g_cam.target, dt);
+    terrain_update_trees(&g_terrain, g_cam.target, dt);
+
     /* Render 3D Viewport */
     render_scene_3d(vx, vy, vw, vh, view, proj, cam_pos);
 
@@ -1260,7 +1398,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
     {
       bool editing_active = g_gizmo.dragging || g_bone_gizmo_dragging ||
                             g_bone_direct_ik || g_terrain.stroke_active ||
-                            (g_ui.scrub_field_id >= 0) || g_ui.editing_text;
+                            (g_ui.scrub_field_id >= 0) || g_ui.editing_text ||
+                            scene_any_anim_playing(&g_scene);
       if (!editing_active) {
         history_commit_if_changed(&g_history, &g_scene, &g_terrain, &g_sky,
                                   &g_settings);

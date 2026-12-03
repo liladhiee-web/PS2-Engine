@@ -59,7 +59,7 @@ void tex_loader_shutdown(void) {
     }
 }
 
-static unsigned int upload_rgba_gl(const uint8_t *rgba, int w, int h) {
+static unsigned int upload_rgba_gl_ex(const uint8_t *rgba, int w, int h, bool clamp_edge) {
     if (!rgba || w <= 0 || h <= 0) return 0;
     if (!wglGetCurrentContext()) return 0;
 
@@ -68,14 +68,63 @@ static unsigned int upload_rgba_gl(const uint8_t *rgba, int w, int h) {
     glBindTexture(GL_TEXTURE_2D, tid);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    GLint wrap = clamp_edge ? 0x812F : GL_REPEAT; /* GL_CLAMP_TO_EDGE when supported */
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
     return (unsigned int)tid;
 }
 
-static unsigned int extract_gp_bitmap_to_gl(void *gp_bmp) {
+static unsigned int upload_rgba_gl(const uint8_t *rgba, int w, int h) {
+    return upload_rgba_gl_ex(rgba, w, h, false);
+}
+
+static void dilate_foliage_alpha_edges(uint8_t *rgba, int w, int h) {
+    /* Bleed opaque foliage green RGB into alpha=0 pixels so GL_LINEAR edges have zero white fringe */
+    size_t px_bytes = (size_t)w * (size_t)h * 4u;
+    uint8_t *tmp = (uint8_t *)malloc(px_bytes);
+    if (!tmp) return;
+
+    for (int pass = 0; pass < 3; pass++) {
+        memcpy(tmp, rgba, px_bytes);
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                size_t idx = ((size_t)y * (size_t)w + (size_t)x) * 4u;
+                if (tmp[idx + 3] >= 24) continue;
+                int sr = 0, sg = 0, sb = 0, cnt = 0;
+                for (int dy = -1; dy <= 1; dy++) {
+                    int ny = y + dy;
+                    if (ny < 0 || ny >= h) continue;
+                    for (int dx = -1; dx <= 1; dx++) {
+                        int nx = x + dx;
+                        if (nx < 0 || nx >= w || (dx == 0 && dy == 0)) continue;
+                        size_t nidx = ((size_t)ny * (size_t)w + (size_t)nx) * 4u;
+                        if (tmp[nidx + 3] >= 24) {
+                            sr += tmp[nidx + 0];
+                            sg += tmp[nidx + 1];
+                            sb += tmp[nidx + 2];
+                            cnt++;
+                        }
+                    }
+                }
+                if (cnt > 0) {
+                    rgba[idx + 0] = (uint8_t)(sr / cnt);
+                    rgba[idx + 1] = (uint8_t)(sg / cnt);
+                    rgba[idx + 2] = (uint8_t)(sb / cnt);
+                } else if (pass == 0) {
+                    /* Replace bright white/grey transparent interior with deep grass green */
+                    rgba[idx + 0] = 52;
+                    rgba[idx + 1] = 105;
+                    rgba[idx + 2] = 22;
+                }
+            }
+        }
+    }
+    free(tmp);
+}
+
+static unsigned int extract_gp_bitmap_to_gl_ex(void *gp_bmp, bool foliage) {
     if (!gp_bmp) return 0;
     uint32_t w = 0, h = 0;
     if (GdipGetImageWidth(gp_bmp, &w) != 0 || GdipGetImageHeight(gp_bmp, &h) != 0 || w == 0 || h == 0) {
@@ -106,13 +155,20 @@ static unsigned int extract_gp_bitmap_to_gl(void *gp_bmp) {
                 dst[x * 4 + 3] = row[x * 4 + 3];
             }
         }
-        tid = upload_rgba_gl(rgba, (int)w, (int)h);
+        if (foliage) {
+            dilate_foliage_alpha_edges(rgba, (int)w, (int)h);
+        }
+        tid = upload_rgba_gl_ex(rgba, (int)w, (int)h, foliage);
         free(rgba);
     }
 
     GdipBitmapUnlockBits(gp_bmp, &bd);
     GdipDisposeImage(gp_bmp);
     return tid;
+}
+
+static unsigned int extract_gp_bitmap_to_gl(void *gp_bmp) {
+    return extract_gp_bitmap_to_gl_ex(gp_bmp, false);
 }
 
 static unsigned int try_load_tga_memory(const uint8_t *data, size_t len) {
@@ -221,6 +277,36 @@ unsigned int tex_load_from_memory(const uint8_t *data, size_t len) {
     }
 
     return try_load_tga_memory(data, len);
+}
+
+unsigned int tex_load_foliage_from_memory(const uint8_t *data, size_t len) {
+    if (!data || len == 0 || !wglGetCurrentContext()) return 0;
+    tex_loader_init();
+
+    if (g_gdip_active) {
+        HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, len);
+        if (hmem) {
+            void *dst = GlobalLock(hmem);
+            if (dst) {
+                memcpy(dst, data, len);
+                GlobalUnlock(hmem);
+                IStream *stream = NULL;
+                if (SUCCEEDED(CreateStreamOnHGlobal(hmem, TRUE, &stream)) && stream) {
+                    void *gp_bmp = NULL;
+                    int st = GdipCreateBitmapFromStream(stream, &gp_bmp);
+                    stream->lpVtbl->Release(stream);
+                    if (st == 0 && gp_bmp) {
+                        return extract_gp_bitmap_to_gl_ex(gp_bmp, true);
+                    }
+                } else {
+                    GlobalFree(hmem);
+                }
+            } else {
+                GlobalFree(hmem);
+            }
+        }
+    }
+    return 0;
 }
 
 unsigned int tex_load_from_file(const char *filepath) {

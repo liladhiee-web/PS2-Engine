@@ -32,6 +32,7 @@ typedef struct {
     bool frame_sel_req;
     bool import_model_req;
     bool load_tex_req;
+    bool add_anim_req;
     bool save_req;
     bool save_as_req;
     bool load_req;
@@ -55,8 +56,10 @@ typedef struct {
     bool lmb_released;
     int wheel_delta;
 
-    /* Hierarchy scroll */
+    /* Hierarchy & Inspector scroll */
     float hier_scroll;
+    float insp_scroll;
+    float insp_max_scroll;
 
     /* Active numeric/text field editing */
     int active_field_id; /* -1 = none, 100 = name */

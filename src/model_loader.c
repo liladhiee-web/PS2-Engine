@@ -983,6 +983,196 @@ static void glb_traverse_node(const JsonVal *root, int node_idx, Mat4 parent_mat
     }
 }
 
+static float glb_read_norm_comp(const uint8_t *p, int comp_type) {
+    if (comp_type == 5126) {
+        float v = 0.0f; memcpy(&v, p, 4); return v;
+    } else if (comp_type == 5120) {
+        int8_t v = (int8_t)p[0]; float r = (float)v / 127.0f; return (r < -1.0f) ? -1.0f : r;
+    } else if (comp_type == 5121) {
+        return (float)p[0] / 255.0f;
+    } else if (comp_type == 5122) {
+        int16_t v = 0; memcpy(&v, p, 2); float r = (float)v / 32767.0f; return (r < -1.0f) ? -1.0f : r;
+    } else if (comp_type == 5123) {
+        uint16_t v = 0; memcpy(&v, p, 2); return (float)v / 65535.0f;
+    }
+    return 0.0f;
+}
+
+static size_t glb_comp_size(int comp_type) {
+    if (comp_type == 5126 || comp_type == 5124 || comp_type == 5125) return 4;
+    if (comp_type == 5122 || comp_type == 5123) return 2;
+    return 1;
+}
+
+static bool glb_extract_animations(const JsonVal *root, const uint8_t *bin, size_t bin_len,
+                                   const char *src_path, AnimLibrary *out_lib) {
+    if (!root || !bin || !out_lib) return false;
+    const JsonVal *anims = j_get(root, "animations");
+    const JsonVal *nodes = j_get(root, "nodes");
+    if (!anims || anims->type != J_ARR || anims->count <= 0 || !nodes) return false;
+
+    int added = 0;
+    for (int ai = 0; ai < anims->count; ai++) {
+        const JsonVal *anim = j_at(anims, ai);
+        const JsonVal *samplers = j_get(anim, "samplers");
+        const JsonVal *channels = j_get(anim, "channels");
+        if (!samplers || samplers->type != J_ARR || !channels || channels->type != J_ARR) continue;
+
+        char cname[48];
+        const JsonVal *nm = j_get(anim, "name");
+        if (nm && nm->type == J_STR && nm->str && nm->str[0]) {
+            snprintf(cname, sizeof(cname), "%.47s", nm->str);
+        } else {
+            snprintf(cname, sizeof(cname), "Anim_%02d", out_lib->count + 1);
+        }
+
+        AnimClip *clip = anim_lib_add_empty(out_lib, cname, src_path);
+        if (!clip) continue;
+        added++;
+
+        for (int ci = 0; ci < channels->count; ci++) {
+            const JsonVal *ch = j_at(channels, ci);
+            int sidx = j_int(j_get(ch, "sampler"), -1);
+            const JsonVal *tgt = j_get(ch, "target");
+            int nidx = j_int(j_get(tgt, "node"), -1);
+            const JsonVal *pathv = j_get(tgt, "path");
+            if (sidx < 0 || nidx < 0 || !pathv || pathv->type != J_STR || !pathv->str) continue;
+
+            const JsonVal *samp = j_at(samplers, sidx);
+            const JsonVal *jnode = j_at(nodes, nidx);
+            if (!samp || !jnode) continue;
+
+            int in_acc = j_int(j_get(samp, "input"), -1);
+            int out_acc = j_int(j_get(samp, "output"), -1);
+            const JsonVal *interp = j_get(samp, "interpolation");
+            bool is_cubic = (interp && interp->type == J_STR && interp->str &&
+                             strcmp(interp->str, "CUBICSPLINE") == 0);
+
+            int t_cnt = 0, t_comp = 0, t_stride = 0;
+            const uint8_t *t_ptr = glb_accessor_ptr(root, in_acc, bin, bin_len, &t_cnt, &t_comp, &t_stride, 4);
+            if (!t_ptr || t_comp != 5126 || t_cnt <= 0) continue;
+
+            const JsonVal *jnm = j_get(jnode, "name");
+            char bname[48];
+            if (jnm && jnm->type == J_STR && jnm->str && jnm->str[0]) {
+                snprintf(bname, sizeof(bname), "%.47s", jnm->str);
+            } else {
+                snprintf(bname, sizeof(bname), "Bone_%02d", nidx);
+            }
+            AnimTrack *tr = anim_clip_get_or_add_track(clip, bname);
+            if (!tr) continue;
+            if (!tr->has_src_rest) {
+                glb_decompose_trs(jnode, &tr->src_rest_pos, &tr->src_rest_rot, &tr->src_rest_scale);
+                tr->has_src_rest = true;
+            }
+
+            if (strcmp(pathv->str, "translation") == 0) {
+                int v_cnt = 0, v_comp = 0, v_stride = 0;
+                const uint8_t *v_ptr = glb_accessor_ptr(root, out_acc, bin, bin_len, &v_cnt, &v_comp, &v_stride, 12);
+                if (!v_ptr || v_comp != 5126 || v_cnt <= 0) continue;
+                int step = is_cubic ? 3 : 1;
+                int off = is_cubic ? 1 : 0;
+                int kcnt = (v_cnt >= t_cnt * step) ? t_cnt : (v_cnt / step);
+                if (kcnt <= 0) continue;
+                free(tr->pos_times); free(tr->pos_vals);
+                tr->pos_times = (float *)malloc((size_t)kcnt * sizeof(float));
+                tr->pos_vals = (Vec3 *)malloc((size_t)kcnt * sizeof(Vec3));
+                tr->pos_count = kcnt;
+                for (int k = 0; k < kcnt; k++) {
+                    memcpy(&tr->pos_times[k], t_ptr + (size_t)k * (size_t)t_stride, 4);
+                    const float *fp = (const float *)(v_ptr + (size_t)(k * step + off) * (size_t)v_stride);
+                    tr->pos_vals[k] = v3(fp[0], fp[1], fp[2]);
+                }
+            } else if (strcmp(pathv->str, "rotation") == 0) {
+                int v_cnt = 0, v_comp = 0, v_stride = 0;
+                const uint8_t *v_ptr = glb_accessor_ptr(root, out_acc, bin, bin_len, &v_cnt, &v_comp, &v_stride, 4);
+                if (!v_ptr || v_cnt <= 0) continue;
+                size_t csz = glb_comp_size(v_comp);
+                if ((size_t)v_stride < csz * 4u) v_stride = (int)(csz * 4u);
+                int step = is_cubic ? 3 : 1;
+                int off = is_cubic ? 1 : 0;
+                int kcnt = (v_cnt >= t_cnt * step) ? t_cnt : (v_cnt / step);
+                if (kcnt <= 0) continue;
+                free(tr->rot_times); free(tr->rot_vals);
+                tr->rot_times = (float *)malloc((size_t)kcnt * sizeof(float));
+                tr->rot_vals = (Quat *)malloc((size_t)kcnt * sizeof(Quat));
+                tr->rot_count = kcnt;
+                for (int k = 0; k < kcnt; k++) {
+                    memcpy(&tr->rot_times[k], t_ptr + (size_t)k * (size_t)t_stride, 4);
+                    const uint8_t *qp = v_ptr + (size_t)(k * step + off) * (size_t)v_stride;
+                    Quat q = {
+                        glb_read_norm_comp(qp + 0 * csz, v_comp),
+                        glb_read_norm_comp(qp + 1 * csz, v_comp),
+                        glb_read_norm_comp(qp + 2 * csz, v_comp),
+                        glb_read_norm_comp(qp + 3 * csz, v_comp)
+                    };
+                    tr->rot_vals[k] = q_norm(q);
+                }
+            }
+        }
+        anim_clip_finalize(clip);
+    }
+    return added > 0;
+}
+
+bool model_load_glb_animations(const char *filepath, AnimLibrary *out_lib) {
+    FILE *fp = fopen(filepath, "rb");
+    if (!fp) return false;
+    fseek(fp, 0, SEEK_END);
+    long fsize = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (fsize < 20) { fclose(fp); return false; }
+
+    uint8_t *file_buf = (uint8_t *)malloc((size_t)fsize);
+    if (!file_buf) { fclose(fp); return false; }
+    if (fread(file_buf, 1, (size_t)fsize, fp) != (size_t)fsize) {
+        free(file_buf); fclose(fp); return false;
+    }
+    fclose(fp);
+
+    uint32_t magic = 0, version = 0;
+    memcpy(&magic, file_buf, 4);
+    memcpy(&version, file_buf + 4, 4);
+    if (magic != 0x46546C67u || version != 2) {
+        free(file_buf);
+        return false;
+    }
+
+    const char *json_ptr = NULL; size_t json_len = 0;
+    const uint8_t *bin_ptr = NULL; size_t bin_len = 0;
+    size_t pos = 12;
+    while (pos + 8 <= (size_t)fsize) {
+        uint32_t clen = 0, ctype = 0;
+        memcpy(&clen, file_buf + pos, 4);
+        memcpy(&ctype, file_buf + pos + 4, 4);
+        pos += 8;
+        if (pos + clen > (size_t)fsize) break;
+        if (ctype == 0x4E4F534Au && !json_ptr) { json_ptr = (const char *)(file_buf + pos); json_len = clen; }
+        else if (ctype == 0x004E4942u && !bin_ptr) { bin_ptr = file_buf + pos; bin_len = clen; }
+        pos += clen;
+    }
+
+    if (!json_ptr || !bin_ptr || json_len == 0) {
+        free(file_buf);
+        return false;
+    }
+    char *json_str = (char *)malloc(json_len + 1);
+    memcpy(json_str, json_ptr, json_len);
+    json_str[json_len] = '\0';
+
+    JsonVal root;
+    const char *jcur = json_str;
+    bool parsed = j_parse_val(&jcur, &root, 0);
+    free(json_str);
+    bool ok = false;
+    if (parsed && root.type == J_OBJ) {
+        ok = glb_extract_animations(&root, bin_ptr, bin_len, filepath, out_lib);
+    }
+    json_free(&root);
+    free(file_buf);
+    return ok;
+}
+
 bool model_load_glb(const char *filepath, Mesh *m) {
     FILE *fp = fopen(filepath, "rb");
     if (!fp) return false;
@@ -1099,6 +1289,10 @@ bool model_load_glb(const char *filepath, Mesh *m) {
         }
     }
 
+    if (m->tri_count > 0) {
+        glb_extract_animations(&root, bin_ptr, bin_len, NULL, &m->anims);
+    }
+
     json_free(&root);
     free(file_buf);
     return m->tri_count > 0;
@@ -1183,6 +1377,41 @@ static bool fbx_read_array_i32(const uint8_t **p, const uint8_t *end,
     *p += comp_len;
 
     int32_t *raw = (int32_t *)malloc(raw_bytes);
+    if (!raw) return false;
+    if (enc == 0) {
+        if (comp_len < raw_bytes) { free(raw); return false; }
+        memcpy(raw, src, raw_bytes);
+    } else if (enc == 1) {
+        if (!zlib_decompress(src, comp_len, (uint8_t *)raw, raw_bytes)) {
+            free(raw);
+            return false;
+        }
+    } else {
+        free(raw);
+        return false;
+    }
+
+    *out_vals = raw;
+    *out_cnt = arr_len;
+    return true;
+}
+
+static bool fbx_read_array_i64(const uint8_t **p, const uint8_t *end,
+                               int64_t **out_vals, uint32_t *out_cnt) {
+    if (*p + 12 > end) return false;
+    uint32_t arr_len = 0, enc = 0, comp_len = 0;
+    memcpy(&arr_len, *p, 4);
+    memcpy(&enc, *p + 4, 4);
+    memcpy(&comp_len, *p + 8, 4);
+    *p += 12;
+
+    size_t raw_bytes = (size_t)arr_len * 8u;
+    if (arr_len == 0 || *p + comp_len > end) return false;
+
+    const uint8_t *src = *p;
+    *p += comp_len;
+
+    int64_t *raw = (int64_t *)malloc(raw_bytes);
     if (!raw) return false;
     if (enc == 0) {
         if (comp_len < raw_bytes) { free(raw); return false; }
@@ -1411,6 +1640,32 @@ typedef struct {
     char prop_name[64];
 } FbxConnRec;
 
+typedef struct {
+    int64_t id;
+    char name[48];
+} FbxAnimStackRec;
+
+typedef struct {
+    int64_t id;
+    int64_t stack_id;
+} FbxAnimLayerRec;
+
+typedef struct {
+    int64_t id;
+    int64_t layer_id;
+    int64_t model_id;
+    char prop_name[32]; /* "Lcl Translation", "Lcl Rotation", "Lcl Scaling" */
+    double def_val[3];
+    int curve_idx[3];   /* x=0, y=1, z=2 */
+} FbxAnimCurveNodeRec;
+
+typedef struct {
+    int64_t id;
+    int key_count;
+    float *times;
+    float *vals;
+} FbxAnimCurveRec;
+
 #define FBX_MAX_RECS 256
 
 typedef struct {
@@ -1421,12 +1676,50 @@ typedef struct {
     FbxTexRec     videos[FBX_MAX_RECS];   int video_cnt;
     FbxTexRec     texs[FBX_MAX_RECS];     int tex_cnt;
     FbxMatRec     mats[FBX_MAX_RECS];     int mat_cnt;
-    FbxConnRec    conns[2048];            int conn_cnt;
+    FbxConnRec   *conns;                  int conn_cnt; int conn_cap;
+
+    FbxAnimStackRec stacks[32];           int stack_cnt;
+    FbxAnimLayerRec layers[64];           int layer_cnt;
+    FbxAnimCurveNodeRec *cnodes;          int cnode_cnt; int cnode_cap;
+    FbxAnimCurveRec     *curves;          int curve_cnt; int curve_cap;
+    int active_cnode;
+    int active_curve;
 
     /* Per-emitted-triangle-vertex original FBX vertex index */
     int *tri_orig_vi;
     int tri_orig_cap;
 } FbxSceneCtx;
+
+static void fbx_add_conn(FbxSceneCtx *ctx, int64_t sid, int64_t did, const char *propn) {
+    if (ctx->conn_cnt >= ctx->conn_cap) {
+        int ncap = (ctx->conn_cap == 0) ? 1024 : ctx->conn_cap * 2;
+        FbxConnRec *nc = (FbxConnRec *)realloc(ctx->conns, (size_t)ncap * sizeof(FbxConnRec));
+        if (!nc) return;
+        ctx->conns = nc;
+        ctx->conn_cap = ncap;
+    }
+    FbxConnRec *cr = &ctx->conns[ctx->conn_cnt++];
+    cr->src_id = sid;
+    cr->dst_id = did;
+    snprintf(cr->prop_name, sizeof(cr->prop_name), "%s", propn ? propn : "");
+}
+
+static void fbx_ctx_free_allocs(FbxSceneCtx *ctx) {
+    if (!ctx) return;
+    for (int cl = 0; cl < ctx->cluster_cnt; cl++) {
+        free(ctx->clusters[cl].indexes);
+        free(ctx->clusters[cl].weights);
+    }
+    for (int i = 0; i < ctx->curve_cnt; i++) {
+        free(ctx->curves[i].times);
+        free(ctx->curves[i].vals);
+    }
+    free(ctx->curves);
+    free(ctx->cnodes);
+    free(ctx->conns);
+    free(ctx->tri_orig_vi);
+    free(ctx);
+}
 
 static bool str_contains_ci(const char *hay, const char *needle) {
     size_t nl = strlen(needle);
@@ -1527,7 +1820,7 @@ static void fbx_parse_children(const uint8_t *buf, size_t fsize, size_t start, s
         const uint8_t *pend = p + prop_len;
         size_t children_start = pos + (size_t)prop_len;
 
-        if (strcmp(name, "Geometry") == 0) {
+        if (strcmp(name, "Geometry") == 0 && m && tri_cap) {
             int64_t gid = 0;
             if (num_props >= 1) fbx_read_i64_prop(&p, pend, &gid);
             FbxGeomData g;
@@ -1600,17 +1893,18 @@ static void fbx_parse_children(const uint8_t *buf, size_t fsize, size_t start, s
                 fbx_parse_children(buf, fsize, children_start, (size_t)end_off, version,
                                    NULL, filepath, false, 0, -1, ridx, -1, ctx, m, tri_cap, depth + 1);
             }
-        } else if (cur_model_idx >= 0 && strcmp(name, "Properties70") == 0) {
+        } else if ((cur_model_idx >= 0 || ctx->active_cnode >= 0) && strcmp(name, "Properties70") == 0) {
             fbx_parse_children(buf, fsize, children_start, (size_t)end_off, version,
                                NULL, filepath, false, 0, -1, cur_model_idx, -1, ctx, m, tri_cap, depth + 1);
-        } else if (cur_model_idx >= 0 && strcmp(name, "P") == 0 && num_props >= 7) {
+        } else if ((cur_model_idx >= 0 || ctx->active_cnode >= 0) && strcmp(name, "P") == 0 && num_props >= 5) {
             char pname[64] = {0}, pt1[32] = {0}, pt2[32] = {0}, pflag[32] = {0};
             if (fbx_read_string_prop(&p, pend, pname, sizeof(pname)) &&
                 fbx_read_string_prop(&p, pend, pt1, sizeof(pt1)) &&
                 fbx_read_string_prop(&p, pend, pt2, sizeof(pt2)) &&
                 fbx_read_string_prop(&p, pend, pflag, sizeof(pflag))) {
                 double dx = 0, dy = 0, dz = 0;
-                if (fbx_read_f64_prop(&p, pend, &dx) &&
+                if (cur_model_idx >= 0 && num_props >= 7 &&
+                    fbx_read_f64_prop(&p, pend, &dx) &&
                     fbx_read_f64_prop(&p, pend, &dy) &&
                     fbx_read_f64_prop(&p, pend, &dz)) {
                     FbxModelRec *mr = &ctx->models[cur_model_idx];
@@ -1618,7 +1912,96 @@ static void fbx_parse_children(const uint8_t *buf, size_t fsize, size_t start, s
                     else if (strcmp(pname, "Lcl Rotation") == 0) mr->lcl_rot = v3((float)dx, (float)dy, (float)dz);
                     else if (strcmp(pname, "PreRotation") == 0) mr->pre_rot = v3((float)dx, (float)dy, (float)dz);
                     else if (strcmp(pname, "Lcl Scaling") == 0) mr->lcl_scale = v3((float)dx, (float)dy, (float)dz);
+                } else if (ctx->active_cnode >= 0 && fbx_read_f64_prop(&p, pend, &dx)) {
+                    FbxAnimCurveNodeRec *cn = &ctx->cnodes[ctx->active_cnode];
+                    if (strcmp(pname, "d|X") == 0) cn->def_val[0] = dx;
+                    else if (strcmp(pname, "d|Y") == 0) cn->def_val[1] = dx;
+                    else if (strcmp(pname, "d|Z") == 0) cn->def_val[2] = dx;
                 }
+            }
+        } else if (strcmp(name, "AnimationStack") == 0) {
+            int64_t aid = 0; char aname[96] = {0};
+            if (num_props >= 1) fbx_read_i64_prop(&p, pend, &aid);
+            if (num_props >= 2) fbx_read_string_prop(&p, pend, aname, sizeof(aname));
+            if (ctx->stack_cnt < 32) {
+                FbxAnimStackRec *st = &ctx->stacks[ctx->stack_cnt++];
+                st->id = aid;
+                const char *sn = aname;
+                if (strncmp(sn, "AnimStack::", 11) == 0) sn += 11;
+                snprintf(st->name, sizeof(st->name), "%.47s", sn[0] ? sn : "Anim");
+            }
+        } else if (strcmp(name, "AnimationLayer") == 0) {
+            int64_t lid = 0;
+            if (num_props >= 1) fbx_read_i64_prop(&p, pend, &lid);
+            if (ctx->layer_cnt < 64) {
+                ctx->layers[ctx->layer_cnt].id = lid;
+                ctx->layers[ctx->layer_cnt].stack_id = 0;
+                ctx->layer_cnt++;
+            }
+        } else if (strcmp(name, "AnimationCurveNode") == 0) {
+            int64_t nid = 0; char cname[96] = {0};
+            if (num_props >= 1) fbx_read_i64_prop(&p, pend, &nid);
+            if (num_props >= 2) fbx_read_string_prop(&p, pend, cname, sizeof(cname));
+            if (ctx->cnode_cnt >= ctx->cnode_cap) {
+                int ncap = (ctx->cnode_cap == 0) ? 128 : ctx->cnode_cap * 2;
+                FbxAnimCurveNodeRec *na = (FbxAnimCurveNodeRec *)realloc(ctx->cnodes, (size_t)ncap * sizeof(FbxAnimCurveNodeRec));
+                if (na) { ctx->cnodes = na; ctx->cnode_cap = ncap; }
+            }
+            if (ctx->cnode_cnt < ctx->cnode_cap) {
+                int idx = ctx->cnode_cnt++;
+                memset(&ctx->cnodes[idx], 0, sizeof(FbxAnimCurveNodeRec));
+                ctx->cnodes[idx].id = nid;
+                ctx->cnodes[idx].curve_idx[0] = ctx->cnodes[idx].curve_idx[1] = ctx->cnodes[idx].curve_idx[2] = -1;
+                int prev = ctx->active_cnode;
+                ctx->active_cnode = idx;
+                fbx_parse_children(buf, fsize, children_start, (size_t)end_off, version,
+                                   NULL, filepath, false, 0, -1, -1, -1, ctx, m, tri_cap, depth + 1);
+                ctx->active_cnode = prev;
+            }
+        } else if (strcmp(name, "AnimationCurve") == 0) {
+            int64_t cid = 0;
+            if (num_props >= 1) fbx_read_i64_prop(&p, pend, &cid);
+            if (ctx->curve_cnt >= ctx->curve_cap) {
+                int ncap = (ctx->curve_cap == 0) ? 256 : ctx->curve_cap * 2;
+                FbxAnimCurveRec *na = (FbxAnimCurveRec *)realloc(ctx->curves, (size_t)ncap * sizeof(FbxAnimCurveRec));
+                if (na) { ctx->curves = na; ctx->curve_cap = ncap; }
+            }
+            if (ctx->curve_cnt < ctx->curve_cap) {
+                int idx = ctx->curve_cnt++;
+                memset(&ctx->curves[idx], 0, sizeof(FbxAnimCurveRec));
+                ctx->curves[idx].id = cid;
+                int prev = ctx->active_curve;
+                ctx->active_curve = idx;
+                fbx_parse_children(buf, fsize, children_start, (size_t)end_off, version,
+                                   NULL, filepath, false, 0, -1, -1, -1, ctx, m, tri_cap, depth + 1);
+                ctx->active_curve = prev;
+            }
+        } else if (ctx->active_curve >= 0 && strcmp(name, "KeyTime") == 0 && num_props >= 1 && p < pend) {
+            char t = (char)(*p++);
+            int64_t *kt = NULL; uint32_t kcnt = 0;
+            if (t == 'l' && fbx_read_array_i64(&p, pend, &kt, &kcnt) && kcnt > 0) {
+                FbxAnimCurveRec *cv = &ctx->curves[ctx->active_curve];
+                free(cv->times);
+                cv->times = (float *)malloc((size_t)kcnt * sizeof(float));
+                for (uint32_t k = 0; k < kcnt; k++) {
+                    cv->times[k] = (float)((double)kt[k] / 46186158000.0);
+                }
+                if (cv->vals && cv->key_count > 0 && (int)kcnt < cv->key_count) cv->key_count = (int)kcnt;
+                else if (!cv->vals) cv->key_count = (int)kcnt;
+                free(kt);
+            }
+        } else if (ctx->active_curve >= 0 && (strcmp(name, "KeyValueFloat") == 0 || strcmp(name, "KeyValue") == 0) &&
+                   num_props >= 1 && p < pend) {
+            char t = (char)(*p++);
+            double *kv = NULL; uint32_t vcnt = 0;
+            if ((t == 'f' || t == 'd') && fbx_read_array_f64(&p, pend, t, &kv, &vcnt) && vcnt > 0) {
+                FbxAnimCurveRec *cv = &ctx->curves[ctx->active_curve];
+                free(cv->vals);
+                cv->vals = (float *)malloc((size_t)vcnt * sizeof(float));
+                for (uint32_t k = 0; k < vcnt; k++) cv->vals[k] = (float)kv[k];
+                if (cv->times && cv->key_count > 0 && (int)vcnt < cv->key_count) cv->key_count = (int)vcnt;
+                else if (!cv->times) cv->key_count = (int)vcnt;
+                free(kv);
             }
         } else if (strcmp(name, "Deformer") == 0) {
             int64_t did = 0;
@@ -1656,7 +2039,7 @@ static void fbx_parse_children(const uint8_t *buf, size_t fsize, size_t start, s
                 ctx->clusters[cur_cluster_idx].has_tlink = true;
             }
             free(mvals);
-        } else if (strcmp(name, "Video") == 0) {
+        } else if (strcmp(name, "Video") == 0 && m) {
             int64_t vid = 0;
             if (num_props >= 1) fbx_read_i64_prop(&p, pend, &vid);
             if (ctx->video_cnt < FBX_MAX_RECS) {
@@ -1666,7 +2049,7 @@ static void fbx_parse_children(const uint8_t *buf, size_t fsize, size_t start, s
                 fbx_parse_children(buf, fsize, children_start, (size_t)end_off, version,
                                    NULL, filepath, false, 1, ridx, -1, -1, ctx, m, tri_cap, depth + 1);
             }
-        } else if (strcmp(name, "Texture") == 0) {
+        } else if (strcmp(name, "Texture") == 0 && m) {
             int64_t tid_id = 0;
             char tname[64] = {0};
             if (num_props >= 1) fbx_read_i64_prop(&p, pend, &tid_id);
@@ -1679,7 +2062,7 @@ static void fbx_parse_children(const uint8_t *buf, size_t fsize, size_t start, s
                 fbx_parse_children(buf, fsize, children_start, (size_t)end_off, version,
                                    NULL, filepath, false, 2, ridx, -1, -1, ctx, m, tri_cap, depth + 1);
             }
-        } else if (strcmp(name, "Material") == 0) {
+        } else if (strcmp(name, "Material") == 0 && m) {
             int64_t mid = 0;
             if (num_props >= 1) fbx_read_i64_prop(&p, pend, &mid);
             if (ctx->mat_cnt < FBX_MAX_RECS) {
@@ -1709,17 +2092,14 @@ static void fbx_parse_children(const uint8_t *buf, size_t fsize, size_t start, s
         } else if (strcmp(name, "Objects") == 0 || strcmp(name, "Connections") == 0) {
             fbx_parse_children(buf, fsize, children_start, (size_t)end_off, version,
                                NULL, filepath, false, 0, -1, -1, -1, ctx, m, tri_cap, depth + 1);
-        } else if (strcmp(name, "C") == 0 && num_props >= 3 && ctx->conn_cnt < 2048) {
+        } else if (strcmp(name, "C") == 0 && num_props >= 3) {
             char ctype[16] = {0}, propn[64] = {0};
             int64_t sid = 0, did = 0;
             if (fbx_read_string_prop(&p, pend, ctype, sizeof(ctype)) &&
                 fbx_read_i64_prop(&p, pend, &sid) &&
                 fbx_read_i64_prop(&p, pend, &did)) {
                 if (num_props >= 4) fbx_read_string_prop(&p, pend, propn, sizeof(propn));
-                FbxConnRec *cr = &ctx->conns[ctx->conn_cnt++];
-                cr->src_id = sid;
-                cr->dst_id = did;
-                snprintf(cr->prop_name, sizeof(cr->prop_name), "%s", propn);
+                fbx_add_conn(ctx, sid, did, propn);
             }
         } else {
             (void)fbx_skip_prop;
@@ -1895,6 +2275,206 @@ static void fbx_build_skeleton(FbxSceneCtx *ctx, Mesh *m) {
     m->skin_vert_cap = total_v;
 }
 
+static float fbx_eval_curve(const FbxAnimCurveRec *cv, float t, float def_v) {
+    if (!cv || cv->key_count <= 0 || !cv->times || !cv->vals) return def_v;
+    if (cv->key_count == 1 || t <= cv->times[0]) return cv->vals[0];
+    if (t >= cv->times[cv->key_count - 1]) return cv->vals[cv->key_count - 1];
+    int lo = 0, hi = cv->key_count - 1;
+    while (lo + 1 < hi) {
+        int mid = (lo + hi) / 2;
+        if (cv->times[mid] <= t) lo = mid;
+        else hi = mid;
+    }
+    float span = cv->times[lo + 1] - cv->times[lo];
+    float a = (span > 1e-6f) ? ((t - cv->times[lo]) / span) : 0.0f;
+    return cv->vals[lo] + (cv->vals[lo + 1] - cv->vals[lo]) * a;
+}
+
+static int fbx_cmp_f32(const void *a, const void *b) {
+    float fa = *(const float *)a, fb = *(const float *)b;
+    return (fa < fb) ? -1 : ((fa > fb) ? 1 : 0);
+}
+
+static int fbx_merge_curve_times(const FbxAnimCurveRec *c0, const FbxAnimCurveRec *c1,
+                                 const FbxAnimCurveRec *c2, float **out_t) {
+    int total = (c0 ? c0->key_count : 0) + (c1 ? c1->key_count : 0) + (c2 ? c2->key_count : 0);
+    if (total <= 0) return 0;
+    float *tmp = (float *)malloc((size_t)total * sizeof(float));
+    if (!tmp) return 0;
+    int n = 0;
+    const FbxAnimCurveRec *arr[3] = {c0, c1, c2};
+    for (int i = 0; i < 3; i++) {
+        if (!arr[i] || !arr[i]->times) continue;
+        for (int k = 0; k < arr[i]->key_count; k++) tmp[n++] = arr[i]->times[k];
+    }
+    if (n == 0) { free(tmp); return 0; }
+    qsort(tmp, (size_t)n, sizeof(float), fbx_cmp_f32);
+    int uniq = 1;
+    for (int i = 1; i < n; i++) {
+        if (tmp[i] - tmp[uniq - 1] > 1e-4f) tmp[uniq++] = tmp[i];
+    }
+    *out_t = tmp;
+    return uniq;
+}
+
+static bool fbx_extract_animations(FbxSceneCtx *ctx, const char *src_path, AnimLibrary *out_lib) {
+    if (!ctx || !out_lib || ctx->cnode_cnt == 0 || ctx->curve_cnt == 0) return false;
+
+    /* 1. Link Layer -> Stack, CurveNode -> Layer & Model, Curve -> CurveNode */
+    for (int c = 0; c < ctx->conn_cnt; c++) {
+        const FbxConnRec *cr = &ctx->conns[c];
+        /* Layer -> Stack */
+        for (int l = 0; l < ctx->layer_cnt; l++) {
+            if (ctx->layers[l].id == cr->src_id) {
+                for (int s = 0; s < ctx->stack_cnt; s++) {
+                    if (ctx->stacks[s].id == cr->dst_id) {
+                        ctx->layers[l].stack_id = cr->dst_id;
+                        break;
+                    }
+                }
+            }
+        }
+        /* CurveNode -> Layer or Model */
+        for (int cn = 0; cn < ctx->cnode_cnt; cn++) {
+            if (ctx->cnodes[cn].id == cr->src_id) {
+                for (int l = 0; l < ctx->layer_cnt; l++) {
+                    if (ctx->layers[l].id == cr->dst_id) {
+                        ctx->cnodes[cn].layer_id = cr->dst_id;
+                        break;
+                    }
+                }
+                for (int md = 0; md < ctx->model_cnt; md++) {
+                    if (ctx->models[md].id == cr->dst_id) {
+                        ctx->cnodes[cn].model_id = cr->dst_id;
+                        snprintf(ctx->cnodes[cn].prop_name, sizeof(ctx->cnodes[cn].prop_name),
+                                 "%.31s", cr->prop_name);
+                        break;
+                    }
+                }
+            }
+            if (ctx->cnodes[cn].id == cr->dst_id) {
+                /* Curve -> CurveNode */
+                for (int cv = 0; cv < ctx->curve_cnt; cv++) {
+                    if (ctx->curves[cv].id == cr->src_id) {
+                        if (strcmp(cr->prop_name, "d|X") == 0) ctx->cnodes[cn].curve_idx[0] = cv;
+                        else if (strcmp(cr->prop_name, "d|Y") == 0) ctx->cnodes[cn].curve_idx[1] = cv;
+                        else if (strcmp(cr->prop_name, "d|Z") == 0) ctx->cnodes[cn].curve_idx[2] = cv;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    int stack_loops = (ctx->stack_cnt > 0) ? ctx->stack_cnt : 1;
+    int added = 0;
+
+    for (int si = 0; si < stack_loops; si++) {
+        int64_t stack_id = (ctx->stack_cnt > 0) ? ctx->stacks[si].id : 0;
+        const char *sname = (ctx->stack_cnt > 0) ? ctx->stacks[si].name : "Anim";
+        char cname[48];
+        if (src_path && src_path[0] && (_stricmp(sname, "mixamo.com") == 0 || strcmp(sname, "Take 001") == 0)) {
+            const char *s1 = strrchr(src_path, '\\');
+            const char *s2 = strrchr(src_path, '/');
+            const char *base = src_path;
+            if (s1 && s1 + 1 > base) base = s1 + 1;
+            if (s2 && s2 + 1 > base) base = s2 + 1;
+            snprintf(cname, sizeof(cname), "%.47s", base);
+            char *dot = strrchr(cname, '.');
+            if (dot) *dot = '\0';
+        } else {
+            snprintf(cname, sizeof(cname), "%.47s", sname);
+        }
+
+        AnimClip *clip = anim_lib_add_empty(out_lib, cname, src_path);
+        if (!clip) continue;
+        int tracks_before = 0;
+
+        for (int cn = 0; cn < ctx->cnode_cnt; cn++) {
+            const FbxAnimCurveNodeRec *node = &ctx->cnodes[cn];
+            if (node->model_id == 0) continue;
+
+            if (stack_id != 0 && node->layer_id != 0) {
+                bool in_stack = false;
+                for (int l = 0; l < ctx->layer_cnt; l++) {
+                    if (ctx->layers[l].id == node->layer_id && ctx->layers[l].stack_id == stack_id) {
+                        in_stack = true;
+                        break;
+                    }
+                }
+                if (!in_stack) continue;
+            }
+
+            const FbxModelRec *mr = NULL;
+            for (int md = 0; md < ctx->model_cnt; md++) {
+                if (ctx->models[md].id == node->model_id) { mr = &ctx->models[md]; break; }
+            }
+            if (!mr) continue;
+
+            const FbxAnimCurveRec *c0 = (node->curve_idx[0] >= 0) ? &ctx->curves[node->curve_idx[0]] : NULL;
+            const FbxAnimCurveRec *c1 = (node->curve_idx[1] >= 0) ? &ctx->curves[node->curve_idx[1]] : NULL;
+            const FbxAnimCurveRec *c2 = (node->curve_idx[2] >= 0) ? &ctx->curves[node->curve_idx[2]] : NULL;
+            float *ts = NULL;
+            int kcnt = fbx_merge_curve_times(c0, c1, c2, &ts);
+            if (kcnt <= 0 || !ts) continue;
+
+            AnimTrack *tr = anim_clip_get_or_add_track(clip, mr->name);
+            if (!tr) { free(ts); continue; }
+            if (!tr->has_src_rest) {
+                tr->src_rest_pos = mr->lcl_pos;
+                Quat qpre = q_from_euler_deg(mr->pre_rot);
+                Quat qlcl = q_from_euler_deg(mr->lcl_rot);
+                tr->src_rest_rot = q_norm(q_mul(qpre, qlcl));
+                tr->src_rest_scale = mr->lcl_scale;
+                tr->has_src_rest = true;
+            }
+
+            if (strcmp(node->prop_name, "Lcl Translation") == 0) {
+                free(tr->pos_times); free(tr->pos_vals);
+                tr->pos_times = ts;
+                tr->pos_vals = (Vec3 *)malloc((size_t)kcnt * sizeof(Vec3));
+                tr->pos_count = kcnt;
+                for (int k = 0; k < kcnt; k++) {
+                    float t = ts[k];
+                    tr->pos_vals[k] = v3(
+                        fbx_eval_curve(c0, t, (float)node->def_val[0]),
+                        fbx_eval_curve(c1, t, (float)node->def_val[1]),
+                        fbx_eval_curve(c2, t, (float)node->def_val[2])
+                    );
+                }
+                tracks_before++;
+            } else if (strcmp(node->prop_name, "Lcl Rotation") == 0) {
+                free(tr->rot_times); free(tr->rot_vals);
+                tr->rot_times = ts;
+                tr->rot_vals = (Quat *)malloc((size_t)kcnt * sizeof(Quat));
+                tr->rot_count = kcnt;
+                Quat qpre = q_from_euler_deg(mr->pre_rot);
+                for (int k = 0; k < kcnt; k++) {
+                    float t = ts[k];
+                    Vec3 er = v3(
+                        fbx_eval_curve(c0, t, (float)node->def_val[0]),
+                        fbx_eval_curve(c1, t, (float)node->def_val[1]),
+                        fbx_eval_curve(c2, t, (float)node->def_val[2])
+                    );
+                    tr->rot_vals[k] = q_norm(q_mul(qpre, q_from_euler_deg(er)));
+                }
+                tracks_before++;
+            } else {
+                free(ts);
+            }
+        }
+
+        if (tracks_before > 0) {
+            anim_clip_finalize(clip);
+            added++;
+        } else {
+            anim_clip_free(clip);
+            out_lib->count--;
+        }
+    }
+    return added > 0;
+}
+
 static bool load_fbx_binary(const uint8_t *buf, size_t fsize, const char *filepath, Mesh *m) {
     if (fsize < 27) return false;
     uint32_t version = 0;
@@ -1902,10 +2482,15 @@ static bool load_fbx_binary(const uint8_t *buf, size_t fsize, const char *filepa
 
     FbxSceneCtx *ctx = (FbxSceneCtx *)calloc(1, sizeof(FbxSceneCtx));
     if (!ctx) return false;
+    ctx->active_cnode = -1;
+    ctx->active_curve = -1;
     int tri_cap = 0;
     fbx_parse_children(buf, fsize, 27, fsize, version, NULL, filepath, false, 0, -1, -1, -1, ctx, m, &tri_cap, 0);
 
     fbx_build_skeleton(ctx, m);
+    if (m->tri_count > 0) {
+        fbx_extract_animations(ctx, NULL, &m->anims);
+    }
 
     /* 1. Propagate Video -> Texture */
     for (int c = 0; c < ctx->conn_cnt; c++) {
@@ -1978,13 +2563,41 @@ static bool load_fbx_binary(const uint8_t *buf, size_t fsize, const char *filepa
     }
 
     if (m->tex_id == 0 && any_tex != 0) m->tex_id = any_tex;
-    for (int cl = 0; cl < ctx->cluster_cnt; cl++) {
-        free(ctx->clusters[cl].indexes);
-        free(ctx->clusters[cl].weights);
-    }
-    free(ctx->tri_orig_vi);
-    free(ctx);
+    fbx_ctx_free_allocs(ctx);
     return m->tri_count > 0;
+}
+
+bool model_load_fbx_animations(const char *filepath, AnimLibrary *out_lib) {
+    FILE *fp = fopen(filepath, "rb");
+    if (!fp) return false;
+    fseek(fp, 0, SEEK_END);
+    long fsize = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (fsize < 27) { fclose(fp); return false; }
+
+    uint8_t *buf = (uint8_t *)malloc((size_t)fsize);
+    if (!buf) { fclose(fp); return false; }
+    if (fread(buf, 1, (size_t)fsize, fp) != (size_t)fsize) {
+        free(buf); fclose(fp); return false;
+    }
+    fclose(fp);
+
+    bool ok = false;
+    if (memcmp(buf, "Kaydara FBX Binary  \0", 21) == 0) {
+        uint32_t version = 0;
+        memcpy(&version, buf + 23, 4);
+        FbxSceneCtx *ctx = (FbxSceneCtx *)calloc(1, sizeof(FbxSceneCtx));
+        if (ctx) {
+            ctx->active_cnode = -1;
+            ctx->active_curve = -1;
+            fbx_parse_children(buf, (size_t)fsize, 27, (size_t)fsize, version,
+                               NULL, filepath, false, 0, -1, -1, -1, ctx, NULL, NULL, 0);
+            ok = fbx_extract_animations(ctx, filepath, out_lib);
+            fbx_ctx_free_allocs(ctx);
+        }
+    }
+    free(buf);
+    return ok;
 }
 
 static void ascii_parse_doubles(const char *p, double **out_vals, uint32_t *out_cnt) {

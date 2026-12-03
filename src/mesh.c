@@ -1,6 +1,8 @@
 #include "mesh.h"
 #include "model_loader.h"
 #include "tex_loader.h"
+#include "grass_tex_data.h"
+#include "tree_tex_data.h"
 #include <windows.h>
 #include <GL/gl.h>
 #include <ctype.h>
@@ -316,6 +318,7 @@ static void mesh_free_one(Mesh *m) {
     free(m->skel);         m->skel = NULL;
     free(m->skin_verts);   m->skin_verts = NULL;
     m->skin_vert_cap = 0;
+    anim_lib_free(&m->anims);
     free(m->tris);         m->tris = NULL;
     m->tri_count = 0;
 }
@@ -568,10 +571,101 @@ static void build_fighter_rigged(Mesh *m) {
     add_bone_box(m, &cap, v3( 0.11f, 0.68f, 0.00f), v3(0.08f, 0.21f, 0.08f), 13); /* R Thigh */
     add_bone_box(m, &cap, v3( 0.11f, 0.26f, 0.00f), v3(0.065f,0.20f, 0.07f), 14); /* R Shin */
     add_bone_box(m, &cap, v3( 0.11f, 0.04f, 0.05f), v3(0.07f, 0.04f, 0.12f), 15); /* R Foot */
+
+    m->norm_scale = 1.0f;
+    anim_build_fighter_clips(&m->anims, m->skel);
+}
+
+static void add_grass_tuft_3d(Mesh *m, int *cap, float cx, float cz, float yaw,
+                              float width, float height) {
+    float hw = width * 0.5f;
+    for (int plane = 0; plane < 3; plane++) {
+        float ang = yaw + (float)plane * 1.04719755f;
+        float ca = cosf(ang), sa = sinf(ang);
+        float bx = -sa, bz = ca;
+        float bow = height * 0.10f * ((plane & 1) ? -1.0f : 1.0f);
+
+        Vec3 ax = v3(ca, 0.0f, sa);
+        Vec3 base = v3(cx, 0.0f, cz);
+
+        Vec3 L0 = v3_sub(base, v3_scale(ax, hw * 0.88f));
+        Vec3 R0 = v3_add(base, v3_scale(ax, hw * 0.88f));
+        Vec3 L1 = v3_add(v3_sub(base, v3_scale(ax, hw)), v3(bx * bow * 0.8f, height * 0.52f, bz * bow * 0.8f));
+        Vec3 R1 = v3_add(v3_add(base, v3_scale(ax, hw)), v3(bx * bow * 0.8f, height * 0.52f, bz * bow * 0.8f));
+        Vec3 L2 = v3_add(v3_sub(base, v3_scale(ax, hw * 1.12f)), v3(bx * bow * 1.9f, height, bz * bow * 1.9f));
+        Vec3 R2 = v3_add(v3_add(base, v3_scale(ax, hw * 1.12f)), v3(bx * bow * 1.9f, height, bz * bow * 1.9f));
+
+        Vec3 n0 = v3_norm(v3(bx * 0.20f, 0.96f, bz * 0.20f));
+        Vec3 n1 = v3_norm(v3(bx * 0.35f, 0.92f, bz * 0.35f));
+        Vec3 n2 = v3_norm(v3(bx * 0.45f, 0.88f, bz * 0.45f));
+
+        Vec2 u00 = {0.02f, 0.99f}, u10 = {0.98f, 0.99f};
+        Vec2 u01 = {0.02f, 0.49f}, u11 = {0.98f, 0.49f};
+        Vec2 u02 = {0.02f, 0.02f}, u12 = {0.98f, 0.02f};
+
+        mesh_add_tri_uv(m, cap, L0, R0, R1, n0, n0, n1, u00, u10, u11);
+        mesh_add_tri_uv(m, cap, L0, R1, L1, n0, n1, n1, u00, u11, u01);
+        mesh_add_tri_uv(m, cap, L1, R1, R2, n1, n1, n2, u01, u11, u12);
+        mesh_add_tri_uv(m, cap, L1, R2, L2, n1, n2, n2, u01, u12, u02);
+    }
+}
+
+static void build_grass_patch(Mesh *m) {
+    int cap = 0;
+    /* 5 clustered crossed-curved tufts forming a thick, volumetric 3D grass patch */
+    add_grass_tuft_3d(m, &cap,  0.00f,  0.00f, 0.25f, 0.92f, 0.88f);
+    add_grass_tuft_3d(m, &cap,  0.24f,  0.16f, 1.10f, 0.76f, 0.72f);
+    add_grass_tuft_3d(m, &cap, -0.22f,  0.18f, 2.25f, 0.78f, 0.74f);
+    add_grass_tuft_3d(m, &cap,  0.18f, -0.24f, 0.85f, 0.74f, 0.68f);
+    add_grass_tuft_3d(m, &cap, -0.20f, -0.20f, 1.75f, 0.76f, 0.70f);
+    m->alpha_cutout = true;
+    m->tex_id = tex_load_foliage_from_memory(g_builtin_grass_png, sizeof(g_builtin_grass_png));
+}
+
+static void build_tree_3d(Mesh *m) {
+    int cap = 0;
+    const float width = 4.0f;
+    const float height = 5.0f;
+    const float hw = width * 0.5f;
+
+    /* 4 crossed vertical planes at 0, 45, 90, 135 deg with aligned center trunk + spherical canopy normals */
+    for (int plane = 0; plane < 4; plane++) {
+        float ang = 0.20f + (float)plane * 0.78539816f; /* pi/4 */
+        float ca = cosf(ang), sa = sinf(ang);
+        float bx = -sa, bz = ca;
+        float ph = height * (0.94f + 0.06f * cosf((float)plane * 1.7f));
+
+        Vec3 ax = v3(ca, 0.0f, sa);
+        Vec3 L0 = v3_scale(ax, -hw);
+        Vec3 R0 = v3_scale(ax,  hw);
+        Vec3 L1 = v3_add(v3_scale(ax, -hw), v3(0.0f, ph * 0.48f, 0.0f));
+        Vec3 R1 = v3_add(v3_scale(ax,  hw), v3(0.0f, ph * 0.48f, 0.0f));
+        Vec3 L2 = v3_add(v3_scale(ax, -hw), v3(0.0f, ph, 0.0f));
+        Vec3 R2 = v3_add(v3_scale(ax,  hw), v3(0.0f, ph, 0.0f));
+
+        Vec3 nL0 = v3_norm(v3(-ax.x * 0.35f + bx * 0.25f, 0.65f, -ax.z * 0.35f + bz * 0.25f));
+        Vec3 nR0 = v3_norm(v3( ax.x * 0.35f + bx * 0.25f, 0.65f,  ax.z * 0.35f + bz * 0.25f));
+        Vec3 nL1 = v3_norm(v3(-ax.x * 0.45f + bx * 0.30f, 0.78f, -ax.z * 0.45f + bz * 0.30f));
+        Vec3 nR1 = v3_norm(v3( ax.x * 0.45f + bx * 0.30f, 0.78f,  ax.z * 0.45f + bz * 0.30f));
+        Vec3 nL2 = v3_norm(v3(-ax.x * 0.25f + bx * 0.20f, 0.94f, -ax.z * 0.25f + bz * 0.20f));
+        Vec3 nR2 = v3_norm(v3( ax.x * 0.25f + bx * 0.20f, 0.94f,  ax.z * 0.25f + bz * 0.20f));
+
+        Vec2 u00 = {0.01f, 0.995f}, u10 = {0.99f, 0.995f};
+        Vec2 u01 = {0.01f, 0.520f}, u11 = {0.99f, 0.520f};
+        Vec2 u02 = {0.01f, 0.015f}, u12 = {0.99f, 0.015f};
+
+        mesh_add_tri_uv(m, &cap, L0, R0, R1, nL0, nR0, nR1, u00, u10, u11);
+        mesh_add_tri_uv(m, &cap, L0, R1, L1, nL0, nR1, nL1, u00, u11, u01);
+        mesh_add_tri_uv(m, &cap, L1, R1, R2, nL1, nR1, nR2, u01, u11, u12);
+        mesh_add_tri_uv(m, &cap, L1, R2, L2, nL1, nR2, nL2, u01, u12, u02);
+    }
+    m->alpha_cutout = true;
+    m->tex_id = tex_load_foliage_from_memory(g_builtin_tree_png, sizeof(g_builtin_tree_png));
 }
 
 void meshes_init(void) {
     memset(g_meshes, 0, sizeof(g_meshes));
+    for (int i = 0; i < SHAPE_COUNT; i++) g_meshes[i].norm_scale = 1.0f;
     build_cube(&g_meshes[SHAPE_CUBE]);
     build_sphere(&g_meshes[SHAPE_SPHERE]);
     build_cylinder(&g_meshes[SHAPE_CYLINDER]);
@@ -580,6 +674,8 @@ void meshes_init(void) {
     build_pyramid(&g_meshes[SHAPE_PYRAMID]);
     build_torus(&g_meshes[SHAPE_TORUS]);
     build_fighter_rigged(&g_meshes[SHAPE_FIGHTER]);
+    build_grass_patch(&g_meshes[SHAPE_GRASS]);
+    build_tree_3d(&g_meshes[SHAPE_TREE]);
 
     for (int i = 0; i < SHAPE_COUNT; i++) {
         mesh_compute_bounds(&g_meshes[i]);
@@ -616,6 +712,25 @@ const Mesh *mesh_resolve(ShapeType type, int custom_id) {
         return mesh_get_custom(custom_id);
     }
     return mesh_get(type);
+}
+
+Mesh *mesh_resolve_mut(ShapeType type, int custom_id) {
+    if (type == SHAPE_CUSTOM && custom_id >= 0 && custom_id < g_custom_count) {
+        return &g_custom_meshes[custom_id];
+    }
+    if (type >= 0 && type < SHAPE_COUNT) return &g_meshes[type];
+    return NULL;
+}
+
+int mesh_add_anim_file(ShapeType type, int custom_id, const char *filepath) {
+    Mesh *m = mesh_resolve_mut(type, custom_id);
+    if (!m || !m->skel || !filepath || !filepath[0]) return -1;
+    char full[MAX_PATH];
+    DWORD n = GetFullPathNameA(filepath, MAX_PATH, full, NULL);
+    const char *use_path = (n > 0 && n < MAX_PATH) ? full : filepath;
+    int prev = m->anims.count;
+    if (!anim_load_file(use_path, &m->anims)) return -1;
+    return prev;
 }
 
 const char *mesh_custom_name(int custom_id) {
@@ -661,6 +776,8 @@ const char *shape_type_name(ShapeType type) {
         case SHAPE_PYRAMID:  return "Pyramid";
         case SHAPE_TORUS:    return "Torus";
         case SHAPE_FIGHTER:  return "Fighter";
+        case SHAPE_GRASS:    return "Grass";
+        case SHAPE_TREE:     return "Tree";
         case SHAPE_CUSTOM:   return "Imported";
         default:             return "Unknown";
     }
@@ -702,6 +819,7 @@ static void normalize_imported_mesh(Mesh *m) {
     if (max_dim > 1e-5f && (max_dim > 5.0f || max_dim < 0.25f)) {
         scale = 2.0f / max_dim;
     }
+    m->norm_scale = scale;
 
     for (int i = 0; i < m->tri_count; i++) {
         for (int k = 0; k < 3; k++) {
@@ -1123,7 +1241,7 @@ int mesh_import_file(const char *filepath, char *out_name, int out_name_cap) {
     }
 
     if (!ok || loaded.tri_count == 0) {
-        free(loaded.tris);
+        mesh_free_one(&loaded);
         return -1;
     }
 
@@ -1151,6 +1269,10 @@ void mesh_draw_tinted(const Mesh *m, bool wireframe, const float tint[3]) {
     if (!m || m->tri_count == 0) return;
     if (wireframe) {
         glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+    }
+    GLboolean was_cull = glIsEnabled(GL_CULL_FACE);
+    if (m->alpha_cutout) {
+        glDisable(GL_CULL_FACE);
     }
 
     float base_t[3] = {
@@ -1202,9 +1324,14 @@ void mesh_draw_tinted(const Mesh *m, bool wireframe, const float tint[3]) {
         if (use_tex) {
             glEnable(GL_TEXTURE_2D);
             glBindTexture(GL_TEXTURE_2D, m->tex_id);
+            if (m->alpha_cutout) {
+                glEnable(GL_ALPHA_TEST);
+                glAlphaFunc(GL_GREATER, 0.34f);
+            }
         }
         glDrawArrays(GL_TRIANGLES, 0, m->tri_count * 3);
         if (use_tex) {
+            if (m->alpha_cutout) glDisable(GL_ALPHA_TEST);
             glDisable(GL_TEXTURE_2D);
         }
     }
@@ -1214,6 +1341,9 @@ void mesh_draw_tinted(const Mesh *m, bool wireframe, const float tint[3]) {
     glDisableClientState(GL_NORMAL_ARRAY);
     glDisableClientState(GL_VERTEX_ARRAY);
 
+    if (m->alpha_cutout && was_cull) {
+        glEnable(GL_CULL_FACE);
+    }
     if (wireframe) {
         glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
     }

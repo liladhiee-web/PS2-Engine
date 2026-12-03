@@ -1,4 +1,7 @@
 #include "terrain.h"
+#include "tex_loader.h"
+#include "grass_tex_data.h"
+#include "tree_tex_data.h"
 #include <windows.h>
 #include <GL/gl.h>
 #include <math.h>
@@ -88,6 +91,10 @@ void terrain_init(Terrain *t) {
     t->brush_mode = BRUSH_RAISE;
     t->brush_radius = 4.5f;
     t->brush_strength = 4.0f;
+    t->grass_enabled = true;
+    t->grass_dirty = true;
+    t->trees_enabled = true;
+    t->tree_dirty = true;
 
     /* Create flat central arena with low-poly UE5 red hills further out */
     for (int z = 0; z < TERRAIN_GRID_N; z++) {
@@ -247,6 +254,33 @@ void terrain_init_gl(Terrain *t) {
     }
     t->vbo_dirty = true;
     terrain_sync_vbo(t);
+
+    /* Built-in 3D foliage grass & pine tree textures (edge alpha bleed & clamp) */
+    t->grass_tex_id = tex_load_foliage_from_memory(g_builtin_grass_png, sizeof(g_builtin_grass_png));
+    t->grass_clumps = (GrassClump *)calloc(MAX_VISIBLE_GRASS_CLUMPS, sizeof(GrassClump));
+    int max_gverts = MAX_VISIBLE_GRASS_CLUMPS * 36;
+    t->grass_vert_cap = max_gverts;
+    t->grass_verts = (float *)malloc((size_t)max_gverts * 12u * sizeof(float));
+    if (g_tvbo_supported) {
+        p_tGenBuffers(1, &t->grass_vbo);
+        p_tBindBuffer(GL_ARRAY_BUFFER, t->grass_vbo);
+        p_tBufferData(GL_ARRAY_BUFFER, (ptrdiff_t)((size_t)max_gverts * 12u * sizeof(float)), NULL, GL_DYNAMIC_DRAW);
+        p_tBindBuffer(GL_ARRAY_BUFFER, 0);
+    }
+    t->grass_dirty = true;
+
+    t->tree_tex_id = tex_load_foliage_from_memory(g_builtin_tree_png, sizeof(g_builtin_tree_png));
+    t->tree_clumps = (GrassClump *)calloc(MAX_VISIBLE_TREES, sizeof(GrassClump));
+    int max_tverts = MAX_VISIBLE_TREES * 48;
+    t->tree_vert_cap = max_tverts;
+    t->tree_verts = (float *)malloc((size_t)max_tverts * 12u * sizeof(float));
+    if (g_tvbo_supported) {
+        p_tGenBuffers(1, &t->tree_vbo);
+        p_tBindBuffer(GL_ARRAY_BUFFER, t->tree_vbo);
+        p_tBufferData(GL_ARRAY_BUFFER, (ptrdiff_t)((size_t)max_tverts * 12u * sizeof(float)), NULL, GL_DYNAMIC_DRAW);
+        p_tBindBuffer(GL_ARRAY_BUFFER, 0);
+    }
+    t->tree_dirty = true;
 }
 
 void terrain_free(Terrain *t) {
@@ -254,15 +288,35 @@ void terrain_free(Terrain *t) {
         glDeleteTextures(1, &t->tex_id);
         t->tex_id = 0;
     }
+    if (t->grass_tex_id) {
+        glDeleteTextures(1, &t->grass_tex_id);
+        t->grass_tex_id = 0;
+    }
+    if (t->tree_tex_id) {
+        glDeleteTextures(1, &t->tree_tex_id);
+        t->tree_tex_id = 0;
+    }
     if (g_tvbo_supported && wglGetCurrentContext()) {
         if (t->vbo_verts)   p_tDeleteBuffers(1, &t->vbo_verts);
         if (t->vbo_indices) p_tDeleteBuffers(1, &t->vbo_indices);
+        if (t->grass_vbo)   p_tDeleteBuffers(1, &t->grass_vbo);
+        if (t->tree_vbo)    p_tDeleteBuffers(1, &t->tree_vbo);
     }
     t->vbo_verts = 0;
     t->vbo_indices = 0;
+    t->grass_vbo = 0;
+    t->tree_vbo = 0;
     free(t->grid_verts);   t->grid_verts = NULL;
     free(t->grid_indices); t->grid_indices = NULL;
+    free(t->grass_verts);  t->grass_verts = NULL;
+    free(t->grass_clumps); t->grass_clumps = NULL;
+    free(t->tree_verts);   t->tree_verts = NULL;
+    free(t->tree_clumps);  t->tree_clumps = NULL;
     t->grid_index_count = 0;
+    t->grass_vert_count = 0;
+    t->grass_clump_count = 0;
+    t->tree_vert_count = 0;
+    t->tree_clump_count = 0;
 }
 
 const char *terrain_brush_name(TerrainBrushMode mode) {
@@ -272,6 +326,8 @@ const char *terrain_brush_name(TerrainBrushMode mode) {
         case BRUSH_SMOOTH:  return "Smooth";
         case BRUSH_FLATTEN: return "Flatten";
         case BRUSH_NOISE:   return "Noise";
+        case BRUSH_GRASS:   return "Grass";
+        case BRUSH_TREE:    return "Tree";
         default:            return "Unknown";
     }
 }
@@ -343,6 +399,25 @@ bool terrain_raycast(const Terrain *t, Ray r, float max_dist, Vec3 *out_hit) {
     return false;
 }
 
+static void paint_tree_cell_if_spaced(Terrain *t, int cx, int cz) {
+    /* Enforce ~2.4m minimum trunk spacing so trees form natural clusters instead of solid walls */
+    const float min_d2 = 2.4f * 2.4f;
+    int x0 = (cx - 2 < 1) ? 1 : (cx - 2);
+    int x1 = (cx + 2 > TERRAIN_GRID_N - 2) ? (TERRAIN_GRID_N - 2) : (cx + 2);
+    int z0 = (cz - 2 < 1) ? 1 : (cz - 2);
+    int z1 = (cz + 2 > TERRAIN_GRID_N - 2) ? (TERRAIN_GRID_N - 2) : (cz + 2);
+    for (int nz = z0; nz <= z1; nz++) {
+        for (int nx = x0; nx <= x1; nx++) {
+            if (t->tree_density[nz * TERRAIN_GRID_N + nx] > 0) {
+                float dx = (float)(nx - cx) * TERRAIN_CELL;
+                float dz = (float)(nz - cz) * TERRAIN_CELL;
+                if (dx * dx + dz * dz < min_d2) return;
+            }
+        }
+    }
+    t->tree_density[cz * TERRAIN_GRID_N + cx] = 1;
+}
+
 void terrain_sculpt(Terrain *t, Vec3 world_pos, float dt, bool shift_invert) {
     float rad = t->brush_radius;
     if (rad < 0.5f) rad = 0.5f;
@@ -360,6 +435,53 @@ void terrain_sculpt(Terrain *t, Vec3 world_pos, float dt, bool shift_invert) {
     if (min_x > max_x || min_z > max_z) return;
 
     TerrainBrushMode mode = t->brush_mode;
+    if (mode == BRUSH_GRASS) {
+        for (int z = min_z; z <= max_z; z++) {
+            for (int x = min_x; x <= max_x; x++) {
+                float wx = (float)x * TERRAIN_CELL - TERRAIN_HALF;
+                float wz = (float)z * TERRAIN_CELL - TERRAIN_HALF;
+                float dx = wx - world_pos.x;
+                float dz = wz - world_pos.z;
+                float dist = sqrtf(dx * dx + dz * dz);
+                if (dist > rad) continue;
+
+                int idx = z * TERRAIN_GRID_N + x;
+                if (shift_invert) {
+                    t->grass_density[idx] = 0;
+                } else {
+                    float falloff = 1.0f - (dist / rad);
+                    uint8_t target = (falloff > 0.65f) ? 4 : ((falloff > 0.30f) ? 3 : 2);
+                    if (t->grass_density[idx] < target) {
+                        t->grass_density[idx] = target;
+                    }
+                }
+            }
+        }
+        t->grass_dirty = true;
+        return;
+    }
+
+    if (mode == BRUSH_TREE) {
+        for (int z = min_z; z <= max_z; z++) {
+            for (int x = min_x; x <= max_x; x++) {
+                float wx = (float)x * TERRAIN_CELL - TERRAIN_HALF;
+                float wz = (float)z * TERRAIN_CELL - TERRAIN_HALF;
+                float dx = wx - world_pos.x;
+                float dz = wz - world_pos.z;
+                float dist = sqrtf(dx * dx + dz * dz);
+                if (dist > rad) continue;
+
+                if (shift_invert) {
+                    t->tree_density[z * TERRAIN_GRID_N + x] = 0;
+                } else {
+                    paint_tree_cell_if_spaced(t, x, z);
+                }
+            }
+        }
+        t->tree_dirty = true;
+        return;
+    }
+
     if (shift_invert) {
         if (mode == BRUSH_RAISE) mode = BRUSH_LOWER;
         else if (mode == BRUSH_LOWER) mode = BRUSH_RAISE;
@@ -412,12 +534,480 @@ void terrain_sculpt(Terrain *t, Vec3 world_pos, float dt, bool shift_invert) {
 
     terrain_recompute_normals_rect(t, min_x - 1, min_z - 1, max_x + 1, max_z + 1);
     t->vbo_dirty = true;
+    t->grass_dirty = true;
+    t->tree_dirty = true;
 }
 
 void terrain_reset(Terrain *t) {
     memset(t->heights, 0, sizeof(t->heights));
     terrain_recompute_normals(t);
     t->vbo_dirty = true;
+    t->grass_dirty = true;
+    t->tree_dirty = true;
+}
+
+void terrain_fill_grass_area(Terrain *t, Vec3 center, float radius, uint8_t density) {
+    if (!t) return;
+    if (density > 4) density = 4;
+    for (int z = 1; z < TERRAIN_GRID_N - 1; z++) {
+        for (int x = 1; x < TERRAIN_GRID_N - 1; x++) {
+            float wx = (float)x * TERRAIN_CELL - TERRAIN_HALF;
+            float wz = (float)z * TERRAIN_CELL - TERRAIN_HALF;
+            float dx = wx - center.x, dz = wz - center.z;
+            if (dx * dx + dz * dz <= radius * radius) {
+                int idx = z * TERRAIN_GRID_N + x;
+                if (t->grass_density[idx] < density) t->grass_density[idx] = density;
+            }
+        }
+    }
+    t->grass_dirty = true;
+}
+
+void terrain_clear_grass(Terrain *t) {
+    if (!t) return;
+    memset(t->grass_density, 0, sizeof(t->grass_density));
+    t->grass_clump_count = 0;
+    t->grass_vert_count = 0;
+    t->grass_dirty = true;
+}
+
+void terrain_fill_trees_area(Terrain *t, Vec3 center, float radius, uint8_t density) {
+    if (!t) return;
+    if (density == 0) return;
+    for (int z = 1; z < TERRAIN_GRID_N - 1; z++) {
+        for (int x = 1; x < TERRAIN_GRID_N - 1; x++) {
+            float wx = (float)x * TERRAIN_CELL - TERRAIN_HALF;
+            float wz = (float)z * TERRAIN_CELL - TERRAIN_HALF;
+            float dx = wx - center.x, dz = wz - center.z;
+            if (dx * dx + dz * dz <= radius * radius) {
+                paint_tree_cell_if_spaced(t, x, z);
+            }
+        }
+    }
+    t->tree_dirty = true;
+}
+
+void terrain_clear_trees(Terrain *t) {
+    if (!t) return;
+    memset(t->tree_density, 0, sizeof(t->tree_density));
+    t->tree_clump_count = 0;
+    t->tree_vert_count = 0;
+    t->tree_dirty = true;
+}
+
+static void emit_grass_vert(float **dst, Vec3 p, Vec3 n, float u, float v,
+                            float r, float g, float b, float a) {
+    float *d = *dst;
+    d[0] = p.x; d[1] = p.y; d[2] = p.z;
+    d[3] = n.x; d[4] = n.y; d[5] = n.z;
+    d[6] = u;   d[7] = v;
+    d[8] = r;   d[9] = g;   d[10] = b;  d[11] = a;
+    *dst = d + 12;
+}
+
+static void emit_grass_clump_verts(float **dst, const GrassClump *c, float wind_time) {
+    float wind_x = sinf(wind_time * 2.3f + c->x * 0.65f + c->z * 0.45f) * 0.13f +
+                   cosf(wind_time * 1.1f + c->x * 0.25f - c->z * 0.35f) * 0.05f;
+    float wind_z = cosf(wind_time * 1.9f + c->z * 0.60f - c->x * 0.40f) * 0.09f;
+
+    float hw = c->width * 0.5f;
+    float h = c->height;
+
+    /* Root-to-tip ambient occlusion & sunlight tip tint */
+    float r0 = c->cr * 0.44f, g0 = c->cg * 0.50f, b0 = c->cb * 0.36f;
+    float r1 = c->cr * 0.84f, g1 = c->cg * 0.90f, b1 = c->cb * 0.78f;
+    float r2 = c->cr * 1.06f, g2 = c->cg * 1.12f, b2 = c->cb * 0.92f;
+
+    /* 3 crossed, subtly arched 2-segment cards at 0, 60, 120 deg -> rich 3D volume */
+    for (int plane = 0; plane < 3; plane++) {
+        float ang = c->yaw + (float)plane * 1.04719755f; /* pi/3 */
+        float ca = cosf(ang), sa = sinf(ang);
+        /* Outward bow direction perpendicular to blade plane */
+        float bx = -sa, bz = ca;
+        float bow = h * 0.09f * ((plane & 1) ? -1.0f : 1.0f);
+
+        Vec3 ax = v3(ca, 0.0f, sa);
+        Vec3 base = v3(c->x, c->y - 0.03f, c->z);
+
+        Vec3 L0 = v3_sub(base, v3_scale(ax, hw * 0.88f));
+        Vec3 R0 = v3_add(base, v3_scale(ax, hw * 0.88f));
+
+        Vec3 mid_off = v3(wind_x * 0.32f + bx * bow * 0.8f, h * 0.52f, wind_z * 0.32f + bz * bow * 0.8f);
+        Vec3 L1 = v3_add(v3_sub(base, v3_scale(ax, hw * 1.00f)), mid_off);
+        Vec3 R1 = v3_add(v3_add(base, v3_scale(ax, hw * 1.00f)), mid_off);
+
+        Vec3 top_off = v3(wind_x * 1.00f + bx * bow * 1.9f, h * 1.00f, wind_z * 1.00f + bz * bow * 1.9f);
+        Vec3 L2 = v3_add(v3_sub(base, v3_scale(ax, hw * 1.10f)), top_off);
+        Vec3 R2 = v3_add(v3_add(base, v3_scale(ax, hw * 1.10f)), top_off);
+
+        /* Up-biased spherical foliage normals so both sides shade smoothly */
+        Vec3 n0 = v3_norm(v3(bx * 0.20f, 0.95f, bz * 0.20f));
+        Vec3 n1 = v3_norm(v3(bx * 0.35f + wind_x * 0.4f, 0.90f, bz * 0.35f + wind_z * 0.4f));
+        Vec3 n2 = v3_norm(v3(bx * 0.45f + wind_x * 0.8f, 0.86f, bz * 0.45f + wind_z * 0.8f));
+
+        /* Bottom quad (L0, R0, R1) + (L0, R1, L1) */
+        emit_grass_vert(dst, L0, n0, 0.02f, 0.99f, r0, g0, b0, 1.0f);
+        emit_grass_vert(dst, R0, n0, 0.98f, 0.99f, r0, g0, b0, 1.0f);
+        emit_grass_vert(dst, R1, n1, 0.98f, 0.49f, r1, g1, b1, 1.0f);
+
+        emit_grass_vert(dst, L0, n0, 0.02f, 0.99f, r0, g0, b0, 1.0f);
+        emit_grass_vert(dst, R1, n1, 0.98f, 0.49f, r1, g1, b1, 1.0f);
+        emit_grass_vert(dst, L1, n1, 0.02f, 0.49f, r1, g1, b1, 1.0f);
+
+        /* Top quad (L1, R1, R2) + (L1, R2, L2) */
+        emit_grass_vert(dst, L1, n1, 0.02f, 0.49f, r1, g1, b1, 1.0f);
+        emit_grass_vert(dst, R1, n1, 0.98f, 0.49f, r1, g1, b1, 1.0f);
+        emit_grass_vert(dst, R2, n2, 0.98f, 0.02f, r2, g2, b2, 1.0f);
+
+        emit_grass_vert(dst, L1, n1, 0.02f, 0.49f, r1, g1, b1, 1.0f);
+        emit_grass_vert(dst, R2, n2, 0.98f, 0.02f, r2, g2, b2, 1.0f);
+        emit_grass_vert(dst, L2, n2, 0.02f, 0.02f, r2, g2, b2, 1.0f);
+    }
+}
+
+static void add_cell_grass_clumps(const Terrain *t, int x, int z, int n, float scale_w) {
+    float cx = (float)x * TERRAIN_CELL - TERRAIN_HALF;
+    float cz = (float)z * TERRAIN_CELL - TERRAIN_HALF;
+    for (int k = 0; k < n && t->grass_clump_count < MAX_VISIBLE_GRASS_CLUMPS; k++) {
+        float h0 = hash2d(x * 13 + k * 37, z * 17 + k * 53);
+        float h1 = hash2d(x * 29 + k * 71, z * 11 + k * 43);
+        float h2 = hash2d(x * 41 + k * 19, z * 31 + k * 67);
+        float h3 = hash2d(x * 59 + k * 23, z * 47 + k * 83);
+
+        GrassClump *gc = &((Terrain *)t)->grass_clumps[((Terrain *)t)->grass_clump_count++];
+        gc->x = cx + (h0 - 0.5f) * 0.92f;
+        gc->z = cz + (h1 - 0.5f) * 0.92f;
+        gc->y = terrain_sample_height(t, gc->x, gc->z);
+        gc->yaw = h2 * 6.2831853f;
+        gc->width = (0.65f + h3 * 0.42f) * scale_w;
+        gc->height = 0.52f + h2 * 0.42f;
+        gc->phase = h0 * 6.2831853f;
+        gc->cr = 0.88f + h1 * 0.18f;
+        gc->cg = 0.92f + h2 * 0.14f;
+        gc->cb = 0.80f + h3 * 0.18f;
+    }
+}
+
+void terrain_update_grass(Terrain *t, Vec3 cam_target, float dt) {
+    if (!t) return;
+    t->grass_wind_time += dt;
+    t->grass_anim_accum += dt;
+    if (!t->grass_enabled || !t->grass_clumps || !t->grass_verts) {
+        t->grass_vert_count = 0;
+        return;
+    }
+
+    bool rebuilt = false;
+    float cam_move = v3_len(v3_sub(cam_target, t->grass_last_cam));
+    if (t->grass_dirty || cam_move > 6.0f) {
+        t->grass_dirty = false;
+        t->grass_last_cam = cam_target;
+        t->grass_clump_count = 0;
+        rebuilt = true;
+
+        const int min_x = 1, max_x = TERRAIN_GRID_N - 2;
+        const int min_z = 1, max_z = TERRAIN_GRID_N - 2;
+
+        /* Pass 1: count total painted clumps & distance-LOD clumps across entire terrain */
+        int raw_total = 0;
+        int lod_total = 0;
+        for (int z = min_z; z <= max_z; z++) {
+            for (int x = min_x; x <= max_x; x++) {
+                uint8_t dens = t->grass_density[z * TERRAIN_GRID_N + x];
+                if (dens == 0) continue;
+                int n = (dens > 4) ? 4 : (int)dens;
+                float cx = (float)x * TERRAIN_CELL - TERRAIN_HALF;
+                float cz = (float)z * TERRAIN_CELL - TERRAIN_HALF;
+                float dx = cx - cam_target.x, dz = cz - cam_target.z;
+                float d2 = dx * dx + dz * dz;
+                raw_total += n;
+                int lod_n = (d2 <= 30.0f * 30.0f) ? n : ((d2 <= 60.0f * 60.0f) ? ((n + 1) / 2) : 1);
+                lod_total += lod_n;
+            }
+        }
+
+        if (raw_total <= MAX_VISIBLE_GRASS_CLUMPS) {
+            /* Fits completely in budget: keep 100% of painted grass everywhere on all sides */
+            for (int z = min_z; z <= max_z; z++) {
+                for (int x = min_x; x <= max_x; x++) {
+                    uint8_t dens = t->grass_density[z * TERRAIN_GRID_N + x];
+                    if (dens == 0) continue;
+                    int n = (dens > 4) ? 4 : (int)dens;
+                    add_cell_grass_clumps(t, x, z, n, 1.0f);
+                }
+            }
+        } else if (lod_total <= MAX_VISIBLE_GRASS_CLUMPS) {
+            /* Distance LOD keeps full near density and widens distant clumps without deleting sides */
+            for (int z = min_z; z <= max_z; z++) {
+                for (int x = min_x; x <= max_x; x++) {
+                    uint8_t dens = t->grass_density[z * TERRAIN_GRID_N + x];
+                    if (dens == 0) continue;
+                    int n = (dens > 4) ? 4 : (int)dens;
+                    float cx = (float)x * TERRAIN_CELL - TERRAIN_HALF;
+                    float cz = (float)z * TERRAIN_CELL - TERRAIN_HALF;
+                    float dx = cx - cam_target.x, dz = cz - cam_target.z;
+                    float d2 = dx * dx + dz * dz;
+                    int lod_n = (d2 <= 30.0f * 30.0f) ? n : ((d2 <= 60.0f * 60.0f) ? ((n + 1) / 2) : 1);
+                    float sw = (d2 <= 30.0f * 30.0f) ? 1.0f : ((d2 <= 60.0f * 60.0f) ? 1.18f : 1.35f);
+                    add_cell_grass_clumps(t, x, z, lod_n, sw);
+                }
+            }
+        } else {
+            /* Ultra-dense full-map meadow: emit concentric rings nearest-first symmetrically */
+            const float ring_r2[3] = { 30.0f * 30.0f, 60.0f * 60.0f, 1e12f };
+            const float ring_prev[3] = { -1.0f, 30.0f * 30.0f, 60.0f * 60.0f };
+            for (int ring = 0; ring < 3 && t->grass_clump_count < MAX_VISIBLE_GRASS_CLUMPS; ring++) {
+                float r2_lo = ring_prev[ring], r2_hi = ring_r2[ring];
+                for (int z = min_z; z <= max_z && t->grass_clump_count < MAX_VISIBLE_GRASS_CLUMPS; z++) {
+                    for (int x = min_x; x <= max_x && t->grass_clump_count < MAX_VISIBLE_GRASS_CLUMPS; x++) {
+                        uint8_t dens = t->grass_density[z * TERRAIN_GRID_N + x];
+                        if (dens == 0) continue;
+                        float cx = (float)x * TERRAIN_CELL - TERRAIN_HALF;
+                        float cz = (float)z * TERRAIN_CELL - TERRAIN_HALF;
+                        float dx = cx - cam_target.x, dz = cz - cam_target.z;
+                        float d2 = dx * dx + dz * dz;
+                        if (d2 <= r2_lo || d2 > r2_hi) continue;
+                        int n = (dens > 4) ? 4 : (int)dens;
+                        int lod_n = (ring == 0) ? n : ((ring == 1) ? ((n + 1) / 2) : 1);
+                        float sw = (ring == 0) ? 1.0f : ((ring == 1) ? 1.18f : 1.35f);
+                        add_cell_grass_clumps(t, x, z, lod_n, sw);
+                    }
+                }
+            }
+        }
+    }
+
+    if (t->grass_clump_count <= 0) {
+        t->grass_vert_count = 0;
+        return;
+    }
+
+    float min_anim_dt = (t->grass_clump_count > 4096) ? 0.030f : 0.0f;
+    if (!rebuilt && t->grass_vert_count == t->grass_clump_count * 36 && t->grass_anim_accum < min_anim_dt) {
+        return;
+    }
+    t->grass_anim_accum = 0.0f;
+
+    float *dst = t->grass_verts;
+    for (int i = 0; i < t->grass_clump_count; i++) {
+        emit_grass_clump_verts(&dst, &t->grass_clumps[i], t->grass_wind_time);
+    }
+    t->grass_vert_count = t->grass_clump_count * 36;
+
+    if (g_tvbo_supported && t->grass_vbo && t->grass_vert_count > 0) {
+        p_tBindBuffer(GL_ARRAY_BUFFER, t->grass_vbo);
+        p_tBufferSubData(GL_ARRAY_BUFFER, 0,
+                         (ptrdiff_t)((size_t)t->grass_vert_count * 12u * sizeof(float)),
+                         t->grass_verts);
+        p_tBindBuffer(GL_ARRAY_BUFFER, 0);
+    }
+}
+
+static void emit_tree_clump_verts(float **dst, const GrassClump *c, float wind_time) {
+    /* Gentle majestic breeze sway at upper canopy while keeping trunk anchored at root */
+    float wind_x = sinf(wind_time * 1.15f + c->x * 0.22f + c->z * 0.17f) * 0.16f +
+                   cosf(wind_time * 0.65f + c->x * 0.10f - c->z * 0.13f) * 0.06f;
+    float wind_z = cosf(wind_time * 0.95f + c->z * 0.19f - c->x * 0.15f) * 0.12f;
+
+    float hw = c->width * 0.5f;
+    float h = c->height;
+
+    float r0 = c->cr * 0.72f, g0 = c->cg * 0.74f, b0 = c->cb * 0.70f;
+    float r1 = c->cr * 0.94f, g1 = c->cg * 0.96f, b1 = c->cb * 0.92f;
+    float r2 = c->cr * 1.06f, g2 = c->cg * 1.08f, b2 = c->cb * 1.02f;
+
+    /* 4 crossed 2-segment planes (0, 45, 90, 135 deg) -> aligned trunk + spherical canopy */
+    for (int plane = 0; plane < 4; plane++) {
+        float ang = c->yaw + (float)plane * 0.78539816f; /* pi/4 */
+        float ca = cosf(ang), sa = sinf(ang);
+        float bx = -sa, bz = ca;
+
+        Vec3 ax = v3(ca, 0.0f, sa);
+        Vec3 base = v3(c->x, c->y - 0.06f, c->z);
+
+        Vec3 L0 = v3_sub(base, v3_scale(ax, hw));
+        Vec3 R0 = v3_add(base, v3_scale(ax, hw));
+
+        Vec3 mid_off = v3(wind_x * 0.22f, h * 0.48f, wind_z * 0.22f);
+        Vec3 L1 = v3_add(v3_sub(base, v3_scale(ax, hw)), mid_off);
+        Vec3 R1 = v3_add(v3_add(base, v3_scale(ax, hw)), mid_off);
+
+        Vec3 top_off = v3(wind_x, h, wind_z);
+        Vec3 L2 = v3_add(v3_sub(base, v3_scale(ax, hw)), top_off);
+        Vec3 R2 = v3_add(v3_add(base, v3_scale(ax, hw)), top_off);
+
+        Vec3 nL0 = v3_norm(v3(-ax.x * 0.35f + bx * 0.25f, 0.65f, -ax.z * 0.35f + bz * 0.25f));
+        Vec3 nR0 = v3_norm(v3( ax.x * 0.35f + bx * 0.25f, 0.65f,  ax.z * 0.35f + bz * 0.25f));
+        Vec3 nL1 = v3_norm(v3(-ax.x * 0.45f + bx * 0.30f + wind_x * 0.15f, 0.78f,
+                              -ax.z * 0.45f + bz * 0.30f + wind_z * 0.15f));
+        Vec3 nR1 = v3_norm(v3( ax.x * 0.45f + bx * 0.30f + wind_x * 0.15f, 0.78f,
+                               ax.z * 0.45f + bz * 0.30f + wind_z * 0.15f));
+        Vec3 nL2 = v3_norm(v3(-ax.x * 0.25f + bx * 0.20f + wind_x * 0.35f, 0.94f,
+                              -ax.z * 0.25f + bz * 0.20f + wind_z * 0.35f));
+        Vec3 nR2 = v3_norm(v3( ax.x * 0.25f + bx * 0.20f + wind_x * 0.35f, 0.94f,
+                               ax.z * 0.25f + bz * 0.20f + wind_z * 0.35f));
+
+        /* Bottom quad (L0, R0, R1) + (L0, R1, L1) */
+        emit_grass_vert(dst, L0, nL0, 0.01f, 0.995f, r0, g0, b0, 1.0f);
+        emit_grass_vert(dst, R0, nR0, 0.99f, 0.995f, r0, g0, b0, 1.0f);
+        emit_grass_vert(dst, R1, nR1, 0.99f, 0.520f, r1, g1, b1, 1.0f);
+
+        emit_grass_vert(dst, L0, nL0, 0.01f, 0.995f, r0, g0, b0, 1.0f);
+        emit_grass_vert(dst, R1, nR1, 0.99f, 0.520f, r1, g1, b1, 1.0f);
+        emit_grass_vert(dst, L1, nL1, 0.01f, 0.520f, r1, g1, b1, 1.0f);
+
+        /* Top quad (L1, R1, R2) + (L1, R2, L2) */
+        emit_grass_vert(dst, L1, nL1, 0.01f, 0.520f, r1, g1, b1, 1.0f);
+        emit_grass_vert(dst, R1, nR1, 0.99f, 0.520f, r1, g1, b1, 1.0f);
+        emit_grass_vert(dst, R2, nR2, 0.99f, 0.015f, r2, g2, b2, 1.0f);
+
+        emit_grass_vert(dst, L1, nL1, 0.01f, 0.520f, r1, g1, b1, 1.0f);
+        emit_grass_vert(dst, R2, nR2, 0.99f, 0.015f, r2, g2, b2, 1.0f);
+        emit_grass_vert(dst, L2, nL2, 0.01f, 0.015f, r2, g2, b2, 1.0f);
+    }
+}
+
+void terrain_update_trees(Terrain *t, Vec3 cam_target, float dt) {
+    if (!t) return;
+    t->tree_anim_accum += dt;
+    if (!t->trees_enabled || !t->tree_clumps || !t->tree_verts) {
+        t->tree_vert_count = 0;
+        return;
+    }
+
+    bool rebuilt = false;
+    float cam_move = v3_len(v3_sub(cam_target, t->tree_last_cam));
+    if (t->tree_dirty || cam_move > 8.0f) {
+        t->tree_dirty = false;
+        t->tree_last_cam = cam_target;
+        t->tree_clump_count = 0;
+        rebuilt = true;
+
+        for (int z = 1; z < TERRAIN_GRID_N - 1 && t->tree_clump_count < MAX_VISIBLE_TREES; z++) {
+            for (int x = 1; x < TERRAIN_GRID_N - 1 && t->tree_clump_count < MAX_VISIBLE_TREES; x++) {
+                if (t->tree_density[z * TERRAIN_GRID_N + x] == 0) continue;
+                float cx = (float)x * TERRAIN_CELL - TERRAIN_HALF;
+                float cz = (float)z * TERRAIN_CELL - TERRAIN_HALF;
+
+                float h0 = hash2d(x * 19 + 7,  z * 23 + 11);
+                float h1 = hash2d(x * 31 + 13, z * 37 + 29);
+                float h2 = hash2d(x * 43 + 41, z * 53 + 17);
+                float h3 = hash2d(x * 61 + 5,  z * 71 + 47);
+
+                GrassClump *tc = &t->tree_clumps[t->tree_clump_count++];
+                tc->x = cx + (h0 - 0.5f) * 0.85f;
+                tc->z = cz + (h1 - 0.5f) * 0.85f;
+                tc->y = terrain_sample_height(t, tc->x, tc->z);
+                tc->yaw = h2 * 6.2831853f;
+                float scale = 0.84f + h3 * 0.44f; /* varied heights ~4.2m..6.4m */
+                tc->width = 4.0f * scale;
+                tc->height = 5.0f * scale;
+                tc->phase = h0 * 6.2831853f;
+                tc->cr = 0.90f + h1 * 0.14f;
+                tc->cg = 0.92f + h2 * 0.12f;
+                tc->cb = 0.86f + h3 * 0.14f;
+            }
+        }
+    }
+
+    if (t->tree_clump_count <= 0) {
+        t->tree_vert_count = 0;
+        return;
+    }
+
+    float min_anim_dt = (t->tree_clump_count > 512) ? 0.030f : 0.0f;
+    if (!rebuilt && t->tree_vert_count == t->tree_clump_count * 48 && t->tree_anim_accum < min_anim_dt) {
+        return;
+    }
+    t->tree_anim_accum = 0.0f;
+
+    float *dst = t->tree_verts;
+    for (int i = 0; i < t->tree_clump_count; i++) {
+        emit_tree_clump_verts(&dst, &t->tree_clumps[i], t->grass_wind_time);
+    }
+    t->tree_vert_count = t->tree_clump_count * 48;
+
+    if (g_tvbo_supported && t->tree_vbo && t->tree_vert_count > 0) {
+        p_tBindBuffer(GL_ARRAY_BUFFER, t->tree_vbo);
+        p_tBufferSubData(GL_ARRAY_BUFFER, 0,
+                         (ptrdiff_t)((size_t)t->tree_vert_count * 12u * sizeof(float)),
+                         t->tree_verts);
+        p_tBindBuffer(GL_ARRAY_BUFFER, 0);
+    }
+}
+
+static void draw_foliage_arrays(unsigned int tex_id, unsigned int vbo_id,
+                                const float *verts, int vert_count,
+                                bool wireframe, bool depth_only) {
+    if (vert_count <= 0 || !verts) return;
+
+    GLboolean was_cull = glIsEnabled(GL_CULL_FACE);
+    glDisable(GL_CULL_FACE);
+    if (!wireframe && tex_id) {
+        glEnable(GL_TEXTURE_2D);
+        glBindTexture(GL_TEXTURE_2D, tex_id);
+        glEnable(GL_ALPHA_TEST);
+        glAlphaFunc(GL_GREATER, 0.34f);
+    }
+
+    if (wireframe && !depth_only) {
+        glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+    }
+
+    bool use_vbo = (g_tvbo_supported && vbo_id != 0);
+    glEnableClientState(GL_VERTEX_ARRAY);
+    if (!wireframe) glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+    if (!depth_only) {
+        glEnableClientState(GL_NORMAL_ARRAY);
+        glEnableClientState(GL_COLOR_ARRAY);
+    }
+
+    if (use_vbo) {
+        p_tBindBuffer(GL_ARRAY_BUFFER, vbo_id);
+        glVertexPointer(3, GL_FLOAT, 48, (const void *)0);
+        if (!depth_only) glNormalPointer(GL_FLOAT, 48, (const void *)12);
+        if (!wireframe) glTexCoordPointer(2, GL_FLOAT, 48, (const void *)24);
+        if (!depth_only) glColorPointer(4, GL_FLOAT, 48, (const void *)32);
+    } else {
+        glVertexPointer(3, GL_FLOAT, 48, verts);
+        if (!depth_only) glNormalPointer(GL_FLOAT, 48, verts + 3);
+        if (!wireframe) glTexCoordPointer(2, GL_FLOAT, 48, verts + 6);
+        if (!depth_only) glColorPointer(4, GL_FLOAT, 48, verts + 8);
+    }
+
+    glDrawArrays(GL_TRIANGLES, 0, vert_count);
+
+    if (use_vbo) p_tBindBuffer(GL_ARRAY_BUFFER, 0);
+    if (!depth_only) {
+        glDisableClientState(GL_COLOR_ARRAY);
+        glDisableClientState(GL_NORMAL_ARRAY);
+    }
+    if (!wireframe) glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+    glDisableClientState(GL_VERTEX_ARRAY);
+
+    if (wireframe && !depth_only) {
+        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+    }
+    if (!wireframe && tex_id) {
+        glDisable(GL_ALPHA_TEST);
+        glDisable(GL_TEXTURE_2D);
+    }
+    glColor3f(1.0f, 1.0f, 1.0f);
+    if (was_cull) {
+        glEnable(GL_CULL_FACE);
+    }
+}
+
+void terrain_draw_grass(const Terrain *t, bool wireframe, bool depth_only) {
+    if (!t || !t->grass_enabled) return;
+    draw_foliage_arrays(t->grass_tex_id, t->grass_vbo, t->grass_verts,
+                        t->grass_vert_count, wireframe, depth_only);
+}
+
+void terrain_draw_trees(const Terrain *t, bool wireframe, bool depth_only) {
+    if (!t || !t->trees_enabled) return;
+    draw_foliage_arrays(t->tree_tex_id, t->tree_vbo, t->tree_verts,
+                        t->tree_vert_count, wireframe, depth_only);
 }
 
 static void draw_skirt_quad(float x0, float z0, float x1, float z1, float uv_scale) {
@@ -543,9 +1133,11 @@ void terrain_draw_brush(const Terrain *t) {
     const int segs = 40;
     float r = t->brush_radius;
 
-    /* Outer UE5-style cyan/orange brush ring conforming to terrain height */
+    /* Outer UE5-style brush ring conforming to terrain height (emerald/green for foliage) */
     glLineWidth(2.2f);
-    glColor3f(0.22f, 0.88f, 1.0f);
+    if (t->brush_mode == BRUSH_GRASS) glColor3f(0.32f, 0.96f, 0.42f);
+    else if (t->brush_mode == BRUSH_TREE) glColor3f(0.18f, 0.82f, 0.36f);
+    else glColor3f(0.22f, 0.88f, 1.0f);
     glBegin(GL_LINE_LOOP);
     for (int i = 0; i < segs; i++) {
         float a = 2.0f * (float)M_PI * (float)i / (float)segs;

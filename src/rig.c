@@ -176,6 +176,8 @@ BonePose *pose_clone(const BonePose *src) {
     if (!p) return NULL;
     memcpy(p->local_pos_delta, src->local_pos_delta, sizeof(p->local_pos_delta));
     memcpy(p->local_rot_delta, src->local_rot_delta, sizeof(p->local_rot_delta));
+    memcpy(p->ik_target_obj, src->ik_target_obj, sizeof(p->ik_target_obj));
+    memcpy(p->ik_chain_len, src->ik_chain_len, sizeof(p->ik_chain_len));
     memcpy(p->bone_model, src->bone_model, sizeof(p->bone_model));
     memcpy(p->skin_mats, src->skin_mats, sizeof(p->skin_mats));
     p->dirty = true;
@@ -201,6 +203,8 @@ void pose_reset(BonePose *pose) {
     for (int i = 0; i < MAX_BONES; i++) {
         pose->local_pos_delta[i] = v3(0, 0, 0);
         pose->local_rot_delta[i] = q_ident();
+        pose->ik_target_obj[i] = -1;
+        pose->ik_chain_len[i] = 3;
     }
     pose->dirty = true;
 }
@@ -531,6 +535,8 @@ void rig_draw_bones(const Skeleton *skel, const BonePose *pose, Mat4 obj_world,
             draw_joint_diamond(wpos[i], 0.055f, 1.0f, 0.62f, 0.12f);
         } else if (i == hover_bone) {
             draw_joint_diamond(wpos[i], 0.050f, 1.0f, 0.95f, 0.25f);
+        } else if (pose->ik_target_obj[i] >= 0) {
+            draw_joint_diamond(wpos[i], 0.048f, 0.20f, 1.0f, 0.55f);
         } else if (in_ik[i]) {
             draw_joint_diamond(wpos[i], 0.042f, 0.90f, 0.42f, 0.98f);
         } else {
@@ -539,6 +545,28 @@ void rig_draw_bones(const Skeleton *skel, const BonePose *pose, Mat4 obj_world,
     }
 
     glDisable(GL_BLEND);
+    glEnable(GL_DEPTH_TEST);
+}
+
+void rig_draw_ik_tether(Vec3 bone_wpos, Vec3 target_wpos) {
+    glDisable(GL_LIGHTING);
+    glDisable(GL_FOG);
+    glDisable(GL_DEPTH_TEST);
+    glColor3f(0.22f, 0.98f, 0.56f);
+    glLineWidth(1.6f);
+    glBegin(GL_LINES);
+    const int segs = 10;
+    for (int i = 0; i < segs; i += 2) {
+        float t0 = (float)i / (float)segs;
+        float t1 = (float)(i + 1) / (float)segs;
+        Vec3 a = v3_lerp(bone_wpos, target_wpos, t0);
+        Vec3 b = v3_lerp(bone_wpos, target_wpos, t1);
+        glVertex3f(a.x, a.y, a.z);
+        glVertex3f(b.x, b.y, b.z);
+    }
+    glEnd();
+    draw_joint_diamond(target_wpos, 0.045f, 0.22f, 0.98f, 0.56f);
+    glLineWidth(1.0f);
     glEnable(GL_DEPTH_TEST);
 }
 

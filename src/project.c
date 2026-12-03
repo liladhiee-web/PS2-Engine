@@ -4,7 +4,7 @@
 #include <string.h>
 
 #define PROJECT_MAGIC "PS2SCN01"
-#define PROJECT_VERSION 1u
+#define PROJECT_VERSION 5u
 
 static void snapshot_free(ProjectSnapshot *s) {
     if (!s) return;
@@ -12,12 +12,18 @@ static void snapshot_free(ProjectSnapshot *s) {
         for (int i = 0; i < s->count; i++) {
             free(s->objs[i].pos_delta);
             free(s->objs[i].rot_delta);
+            free(s->objs[i].ik_target_obj);
+            free(s->objs[i].ik_chain_len);
         }
         free(s->objs);
         s->objs = NULL;
     }
     free(s->terrain_heights);
     s->terrain_heights = NULL;
+    free(s->grass_density);
+    s->grass_density = NULL;
+    free(s->tree_density);
+    s->tree_density = NULL;
     s->count = 0;
 }
 
@@ -40,6 +46,16 @@ static bool snapshot_capture(ProjectSnapshot *out, uint64_t id,
     if (!out->terrain_heights) return false;
     memcpy(out->terrain_heights, terrain->heights, th_size);
 
+    size_t gd_size = (size_t)TERRAIN_GRID_N * (size_t)TERRAIN_GRID_N;
+    out->grass_density = (uint8_t *)malloc(gd_size);
+    out->tree_density = (uint8_t *)malloc(gd_size);
+    if (!out->grass_density || !out->tree_density) {
+        snapshot_free(out);
+        return false;
+    }
+    memcpy(out->grass_density, terrain->grass_density, gd_size);
+    memcpy(out->tree_density, terrain->tree_density, gd_size);
+
     if (out->count > 0) {
         out->objs = (SnapObj *)calloc((size_t)out->count, sizeof(SnapObj));
         if (!out->objs) {
@@ -57,12 +73,17 @@ static bool snapshot_capture(ProjectSnapshot *out, uint64_t id,
                     out->objs[i].pose_bone_count = bcnt;
                     out->objs[i].pos_delta = (Vec3 *)malloc((size_t)bcnt * sizeof(Vec3));
                     out->objs[i].rot_delta = (Quat *)malloc((size_t)bcnt * sizeof(Quat));
-                    if (!out->objs[i].pos_delta || !out->objs[i].rot_delta) {
+                    out->objs[i].ik_target_obj = (int *)malloc((size_t)bcnt * sizeof(int));
+                    out->objs[i].ik_chain_len = (int *)malloc((size_t)bcnt * sizeof(int));
+                    if (!out->objs[i].pos_delta || !out->objs[i].rot_delta ||
+                        !out->objs[i].ik_target_obj || !out->objs[i].ik_chain_len) {
                         snapshot_free(out);
                         return false;
                     }
                     memcpy(out->objs[i].pos_delta, src->pose->local_pos_delta, (size_t)bcnt * sizeof(Vec3));
                     memcpy(out->objs[i].rot_delta, src->pose->local_rot_delta, (size_t)bcnt * sizeof(Quat));
+                    memcpy(out->objs[i].ik_target_obj, src->pose->ik_target_obj, (size_t)bcnt * sizeof(int));
+                    memcpy(out->objs[i].ik_chain_len, src->pose->ik_chain_len, (size_t)bcnt * sizeof(int));
                 }
             }
         }
@@ -80,6 +101,9 @@ static bool snapshot_matches_live(const ProjectSnapshot *s, const Scene *scene,
 
     size_t th_size = (size_t)TERRAIN_GRID_N * (size_t)TERRAIN_GRID_N * sizeof(float);
     if (memcmp(s->terrain_heights, terrain->heights, th_size) != 0) return false;
+    size_t gd_size = (size_t)TERRAIN_GRID_N * (size_t)TERRAIN_GRID_N;
+    if (s->grass_density && memcmp(s->grass_density, terrain->grass_density, gd_size) != 0) return false;
+    if (s->tree_density && memcmp(s->tree_density, terrain->tree_density, gd_size) != 0) return false;
 
     for (int i = 0; i < s->count; i++) {
         const SceneObject *a = &s->objs[i].obj;
@@ -87,7 +111,10 @@ static bool snapshot_matches_live(const ProjectSnapshot *s, const Scene *scene,
         if (strcmp(a->name, b->name) != 0) return false;
         if (a->shape != b->shape || a->custom_mesh_id != b->custom_mesh_id) return false;
         if (a->visible != b->visible || a->expanded != b->expanded ||
-            a->permanent != b->permanent || a->parent != b->parent) return false;
+            a->permanent != b->permanent || a->parent != b->parent ||
+            a->parent_bone != b->parent_bone) return false;
+        if (a->anim.clip_idx != b->anim.clip_idx || a->anim.loop != b->anim.loop ||
+            a->anim.speed != b->anim.speed || a->anim.time != b->anim.time) return false;
         if (memcmp(&a->pos, &b->pos, sizeof(Vec3)) != 0) return false;
         if (memcmp(&a->rot, &b->rot, sizeof(Vec3)) != 0) return false;
         if (memcmp(&a->scale, &b->scale, sizeof(Vec3)) != 0) return false;
@@ -101,6 +128,10 @@ static bool snapshot_matches_live(const ProjectSnapshot *s, const Scene *scene,
             if (memcmp(s->objs[i].pos_delta, b->pose->local_pos_delta, (size_t)bcnt * sizeof(Vec3)) != 0)
                 return false;
             if (memcmp(s->objs[i].rot_delta, b->pose->local_rot_delta, (size_t)bcnt * sizeof(Quat)) != 0)
+                return false;
+            if (memcmp(s->objs[i].ik_target_obj, b->pose->ik_target_obj, (size_t)bcnt * sizeof(int)) != 0)
+                return false;
+            if (memcmp(s->objs[i].ik_chain_len, b->pose->ik_chain_len, (size_t)bcnt * sizeof(int)) != 0)
                 return false;
         }
     }
@@ -116,9 +147,12 @@ static void snapshot_restore(const ProjectSnapshot *s, Scene *scene, Terrain *te
     scene->next_id = s->next_id;
 
     for (int i = 0; i < s->count; i++) {
+        AnimPlayer saved_anim = s->objs[i].obj.anim;
         scene->objs[i] = s->objs[i].obj;
         scene->objs[i].pose = NULL;
         scene_sync_object_pose(&scene->objs[i]);
+        scene->objs[i].anim = saved_anim;
+        scene->objs[i].anim.playing = false;
         if (scene->objs[i].pose && s->objs[i].pose_bone_count > 0) {
             const Mesh *m = mesh_resolve(scene->objs[i].shape, scene->objs[i].custom_mesh_id);
             int bcnt = (m && m->skel) ? m->skel->count : 0;
@@ -126,6 +160,8 @@ static void snapshot_restore(const ProjectSnapshot *s, Scene *scene, Terrain *te
             if (n > 0) {
                 memcpy(scene->objs[i].pose->local_pos_delta, s->objs[i].pos_delta, (size_t)n * sizeof(Vec3));
                 memcpy(scene->objs[i].pose->local_rot_delta, s->objs[i].rot_delta, (size_t)n * sizeof(Quat));
+                memcpy(scene->objs[i].pose->ik_target_obj, s->objs[i].ik_target_obj, (size_t)n * sizeof(int));
+                memcpy(scene->objs[i].pose->ik_chain_len, s->objs[i].ik_chain_len, (size_t)n * sizeof(int));
                 scene->objs[i].pose->dirty = true;
                 pose_compute_matrices(m->skel, scene->objs[i].pose);
             }
@@ -134,6 +170,14 @@ static void snapshot_restore(const ProjectSnapshot *s, Scene *scene, Terrain *te
 
     size_t th_size = (size_t)TERRAIN_GRID_N * (size_t)TERRAIN_GRID_N * sizeof(float);
     memcpy(terrain->heights, s->terrain_heights, th_size);
+    if (s->grass_density) {
+        memcpy(terrain->grass_density, s->grass_density, (size_t)TERRAIN_GRID_N * (size_t)TERRAIN_GRID_N);
+        terrain->grass_dirty = true;
+    }
+    if (s->tree_density) {
+        memcpy(terrain->tree_density, s->tree_density, (size_t)TERRAIN_GRID_N * (size_t)TERRAIN_GRID_N);
+        terrain->tree_dirty = true;
+    }
     terrain_recompute_normals(terrain);
     terrain->vbo_dirty = true;
 
@@ -299,8 +343,10 @@ bool project_save_file(const char *path, const Scene *scene, const Terrain *terr
     ok = ok && write_exact(f, &sky->sun_azimuth, sizeof(float));
     ok = ok && write_exact(f, sky_flags, sizeof(sky_flags));
 
-    /* Terrain */
+    /* Terrain + Grass + Tree density */
     ok = ok && write_exact(f, terrain->heights, (size_t)TERRAIN_GRID_N * TERRAIN_GRID_N * sizeof(float));
+    ok = ok && write_exact(f, terrain->grass_density, (size_t)TERRAIN_GRID_N * TERRAIN_GRID_N);
+    ok = ok && write_exact(f, terrain->tree_density, (size_t)TERRAIN_GRID_N * TERRAIN_GRID_N);
 
     /* Custom mesh asset paths */
     int32_t asset_cnt = (int32_t)mesh_custom_count();
@@ -323,6 +369,7 @@ bool project_save_file(const char *path, const Scene *scene, const Terrain *terr
         int32_t shape = (int32_t)o->shape;
         int32_t cmid = (int32_t)o->custom_mesh_id;
         int32_t par = (int32_t)o->parent;
+        int32_t pbone = (int32_t)o->parent_bone;
         uint8_t oflags[3] = {
             (uint8_t)(o->visible ? 1 : 0),
             (uint8_t)(o->expanded ? 1 : 0),
@@ -337,6 +384,7 @@ bool project_save_file(const char *path, const Scene *scene, const Terrain *terr
         ok = ok && write_exact(f, o->color, sizeof(o->color));
         ok = ok && write_exact(f, oflags, sizeof(oflags));
         ok = ok && write_exact(f, &par, sizeof(par));
+        ok = ok && write_exact(f, &pbone, sizeof(pbone));
 
         const Mesh *m = mesh_resolve(o->shape, o->custom_mesh_id);
         int32_t bcnt = (o->pose && m && m->skel) ? (int32_t)m->skel->count : 0;
@@ -345,6 +393,34 @@ bool project_save_file(const char *path, const Scene *scene, const Terrain *terr
         if (bcnt > 0) {
             ok = ok && write_exact(f, o->pose->local_pos_delta, (size_t)bcnt * sizeof(Vec3));
             ok = ok && write_exact(f, o->pose->local_rot_delta, (size_t)bcnt * sizeof(Quat));
+            ok = ok && write_exact(f, o->pose->ik_target_obj, (size_t)bcnt * sizeof(int));
+            ok = ok && write_exact(f, o->pose->ik_chain_len, (size_t)bcnt * sizeof(int));
+        }
+
+        /* v3: Object animation player & external animation files */
+        int32_t aclip = (int32_t)o->anim.clip_idx;
+        uint8_t aflags[2] = { (uint8_t)(o->anim.playing ? 1 : 0), (uint8_t)(o->anim.loop ? 1 : 0) };
+        ok = ok && write_exact(f, &aclip, sizeof(aclip));
+        ok = ok && write_exact(f, aflags, sizeof(aflags));
+        ok = ok && write_exact(f, &o->anim.time, sizeof(float));
+        ok = ok && write_exact(f, &o->anim.speed, sizeof(float));
+
+        const char *ext_paths[64];
+        int32_t ext_cnt = 0;
+        if (m && m->anims.count > 0) {
+            for (int ac = 0; ac < m->anims.count && ext_cnt < 64; ac++) {
+                const char *sp = m->anims.clips[ac].source_path;
+                if (!sp || !sp[0]) continue;
+                bool dup = false;
+                for (int k = 0; k < ext_cnt; k++) {
+                    if (_stricmp(ext_paths[k], sp) == 0) { dup = true; break; }
+                }
+                if (!dup) ext_paths[ext_cnt++] = sp;
+            }
+        }
+        ok = ok && write_exact(f, &ext_cnt, sizeof(ext_cnt));
+        for (int k = 0; k < ext_cnt && ok; k++) {
+            ok = ok && write_str(f, ext_paths[k]);
         }
     }
 
@@ -362,7 +438,7 @@ bool project_load_file(const char *path, Scene *scene, Terrain *terrain,
     char magic[8] = {0};
     uint32_t ver = 0;
     if (!read_exact(f, magic, 8) || memcmp(magic, PROJECT_MAGIC, 8) != 0 ||
-        !read_exact(f, &ver, sizeof(ver)) || ver != PROJECT_VERSION) {
+        !read_exact(f, &ver, sizeof(ver)) || (ver < 1u || ver > PROJECT_VERSION)) {
         fclose(f);
         return false;
     }
@@ -373,8 +449,14 @@ bool project_load_file(const char *path, Scene *scene, Terrain *terrain,
     float elev = 35.0f, azim = 140.0f;
     uint8_t sky_flags[2] = {1, 1};
     size_t th_size = (size_t)TERRAIN_GRID_N * (size_t)TERRAIN_GRID_N * sizeof(float);
+    size_t gd_size = (size_t)TERRAIN_GRID_N * (size_t)TERRAIN_GRID_N;
     float *loaded_heights = (float *)malloc(th_size);
-    if (!loaded_heights) {
+    uint8_t *loaded_grass = (uint8_t *)calloc(gd_size, 1);
+    uint8_t *loaded_trees = (uint8_t *)calloc(gd_size, 1);
+    if (!loaded_heights || !loaded_grass || !loaded_trees) {
+        free(loaded_heights);
+        free(loaded_grass);
+        free(loaded_trees);
         fclose(f);
         return false;
     }
@@ -388,11 +470,19 @@ bool project_load_file(const char *path, Scene *scene, Terrain *terrain,
     ok = ok && read_exact(f, &azim, sizeof(float));
     ok = ok && read_exact(f, sky_flags, sizeof(sky_flags));
     ok = ok && read_exact(f, loaded_heights, th_size);
+    if (ver >= 4u) {
+        ok = ok && read_exact(f, loaded_grass, gd_size);
+    }
+    if (ver >= 5u) {
+        ok = ok && read_exact(f, loaded_trees, gd_size);
+    }
 
     int32_t asset_cnt = 0;
     ok = ok && read_exact(f, &asset_cnt, sizeof(asset_cnt));
     if (!ok || asset_cnt < 0 || asset_cnt > MAX_CUSTOM_MESHES) {
         free(loaded_heights);
+        free(loaded_grass);
+        free(loaded_trees);
         fclose(f);
         return false;
     }
@@ -427,6 +517,8 @@ bool project_load_file(const char *path, Scene *scene, Terrain *terrain,
     ok = ok && read_exact(f, &nid, sizeof(nid));
     if (!ok || cnt < 0 || cnt > MAX_SCENE_OBJECTS) {
         free(loaded_heights);
+        free(loaded_grass);
+        free(loaded_trees);
         fclose(f);
         return false;
     }
@@ -439,7 +531,7 @@ bool project_load_file(const char *path, Scene *scene, Terrain *terrain,
 
     for (int i = 0; i < cnt && ok; i++) {
         SceneObject *o = &new_scene.objs[i];
-        int32_t shape = 0, cmid = -1, par = -1, bcnt = 0;
+        int32_t shape = 0, cmid = -1, par = -1, pbone = -1, bcnt = 0;
         uint8_t oflags[3] = {1, 1, 0};
 
         ok = ok && read_exact(f, o->name, sizeof(o->name));
@@ -452,12 +544,17 @@ bool project_load_file(const char *path, Scene *scene, Terrain *terrain,
         ok = ok && read_exact(f, o->color, sizeof(o->color));
         ok = ok && read_exact(f, oflags, sizeof(oflags));
         ok = ok && read_exact(f, &par, sizeof(par));
+        if (ver >= 2u) {
+            ok = ok && read_exact(f, &pbone, sizeof(pbone));
+        }
         ok = ok && read_exact(f, &bcnt, sizeof(bcnt));
         if (!ok || bcnt < 0 || bcnt > MAX_BONES) {
             ok = false;
             break;
         }
 
+        if (ver < 4u && shape == 9) shape = SHAPE_CUSTOM;
+        else if (ver < 5u && shape == 10) shape = SHAPE_CUSTOM;
         o->shape = (shape >= 0 && shape < SHAPE_COUNT) ? (ShapeType)shape : SHAPE_CUBE;
         o->custom_mesh_id = (cmid >= 0 && cmid < asset_cnt) ? remap[cmid] : -1;
         if (o->shape == SHAPE_CUSTOM && o->custom_mesh_id < 0) {
@@ -467,13 +564,21 @@ bool project_load_file(const char *path, Scene *scene, Terrain *terrain,
         o->expanded = oflags[1] != 0;
         o->permanent = oflags[2] != 0;
         o->parent = (par >= -1 && par < cnt && par != i) ? par : -1;
+        o->parent_bone = (o->parent >= 0 && pbone >= -1 && pbone < MAX_BONES) ? pbone : -1;
 
         scene_sync_object_pose(o);
         if (bcnt > 0) {
             Vec3 pbuf[MAX_BONES];
             Quat qbuf[MAX_BONES];
+            int tbuf[MAX_BONES];
+            int cbuf[MAX_BONES];
+            for (int k = 0; k < MAX_BONES; k++) { tbuf[k] = -1; cbuf[k] = 3; }
             ok = ok && read_exact(f, pbuf, (size_t)bcnt * sizeof(Vec3));
             ok = ok && read_exact(f, qbuf, (size_t)bcnt * sizeof(Quat));
+            if (ver >= 2u) {
+                ok = ok && read_exact(f, tbuf, (size_t)bcnt * sizeof(int));
+                ok = ok && read_exact(f, cbuf, (size_t)bcnt * sizeof(int));
+            }
             if (ok && o->pose) {
                 const Mesh *m = mesh_resolve(o->shape, o->custom_mesh_id);
                 int mbcnt = (m && m->skel) ? m->skel->count : 0;
@@ -481,9 +586,53 @@ bool project_load_file(const char *path, Scene *scene, Terrain *terrain,
                 if (n > 0) {
                     memcpy(o->pose->local_pos_delta, pbuf, (size_t)n * sizeof(Vec3));
                     memcpy(o->pose->local_rot_delta, qbuf, (size_t)n * sizeof(Quat));
+                    memcpy(o->pose->ik_target_obj, tbuf, (size_t)n * sizeof(int));
+                    memcpy(o->pose->ik_chain_len, cbuf, (size_t)n * sizeof(int));
                     o->pose->dirty = true;
                     pose_compute_matrices(m->skel, o->pose);
                 }
+            }
+        }
+        if (ver >= 3u && ok) {
+            int32_t aclip = -1, ext_cnt = 0;
+            uint8_t aflags[2] = {0, 1};
+            float atime = 0.0f, aspeed = 1.0f;
+            ok = ok && read_exact(f, &aclip, sizeof(aclip));
+            ok = ok && read_exact(f, aflags, sizeof(aflags));
+            ok = ok && read_exact(f, &atime, sizeof(float));
+            ok = ok && read_exact(f, &aspeed, sizeof(float));
+            ok = ok && read_exact(f, &ext_cnt, sizeof(ext_cnt));
+            if (ok && ext_cnt >= 0 && ext_cnt <= 64) {
+                for (int k = 0; k < ext_cnt && ok; k++) {
+                    char apath[MAX_PATH] = {0};
+                    ok = ok && read_str(f, apath, sizeof(apath));
+                    if (ok && apath[0]) {
+                        const Mesh *cm = mesh_resolve(o->shape, o->custom_mesh_id);
+                        bool loaded = false;
+                        if (cm) {
+                            for (int ac = 0; ac < cm->anims.count; ac++) {
+                                if (cm->anims.clips[ac].source_path[0] &&
+                                    _stricmp(cm->anims.clips[ac].source_path, apath) == 0) {
+                                    loaded = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!loaded) {
+                            mesh_add_anim_file(o->shape, o->custom_mesh_id, apath);
+                        }
+                    }
+                }
+            } else {
+                ok = false;
+            }
+            if (ok) {
+                const Mesh *cm = mesh_resolve(o->shape, o->custom_mesh_id);
+                o->anim.clip_idx = (cm && aclip >= 0 && aclip < cm->anims.count) ? aclip : -1;
+                o->anim.playing = (o->anim.clip_idx >= 0) && (aflags[0] != 0);
+                o->anim.loop = (aflags[1] != 0);
+                o->anim.time = atime;
+                o->anim.speed = (aspeed != 0.0f) ? aspeed : 1.0f;
             }
         }
     }
@@ -492,6 +641,8 @@ bool project_load_file(const char *path, Scene *scene, Terrain *terrain,
     if (!ok) {
         scene_free(&new_scene);
         free(loaded_heights);
+        free(loaded_grass);
+        free(loaded_trees);
         return false;
     }
 
@@ -499,9 +650,15 @@ bool project_load_file(const char *path, Scene *scene, Terrain *terrain,
     *scene = new_scene;
 
     memcpy(terrain->heights, loaded_heights, th_size);
+    memcpy(terrain->grass_density, loaded_grass, gd_size);
+    memcpy(terrain->tree_density, loaded_trees, gd_size);
     free(loaded_heights);
+    free(loaded_grass);
+    free(loaded_trees);
     terrain_recompute_normals(terrain);
     terrain->vbo_dirty = true;
+    terrain->grass_dirty = true;
+    terrain->tree_dirty = true;
 
     sky->sun_elevation = elev;
     sky->sun_azimuth = azim;

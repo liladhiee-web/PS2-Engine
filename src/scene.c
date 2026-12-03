@@ -1,4 +1,5 @@
 #include "scene.h"
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -16,6 +17,12 @@ static void set_obj_defaults(SceneObject *o, const char *name, ShapeType shape, 
     o->visible = true;
     o->expanded = true;
     o->parent = parent;
+    o->parent_bone = -1;
+    o->anim.clip_idx = -1;
+    o->anim.playing = false;
+    o->anim.loop = true;
+    o->anim.time = 0.0f;
+    o->anim.speed = 1.0f;
 }
 
 int scene_add(Scene *s, ShapeType shape, const char *name, int parent_idx) {
@@ -45,6 +52,13 @@ void scene_sync_object_pose(SceneObject *o) {
     const Mesh *m = mesh_resolve(o->shape, o->custom_mesh_id);
     if (m && m->skel && m->skel->count > 0) {
         o->pose = pose_create(m->skel);
+        o->anim.clip_idx = (m->anims.count > 0) ? 0 : -1;
+        o->anim.playing = false;
+        o->anim.time = 0.0f;
+    } else {
+        o->anim.clip_idx = -1;
+        o->anim.playing = false;
+        o->anim.time = 0.0f;
     }
 }
 
@@ -170,6 +184,15 @@ void scene_delete(Scene *s, int idx) {
     for (int i = 0; i < new_count; i++) {
         int p = s->objs[i].parent;
         s->objs[i].parent = (p >= 0 && p < s->count) ? remap[p] : -1;
+        if (s->objs[i].parent < 0) s->objs[i].parent_bone = -1;
+        if (s->objs[i].pose) {
+            for (int b = 0; b < MAX_BONES; b++) {
+                int tgt = s->objs[i].pose->ik_target_obj[b];
+                if (tgt >= 0) {
+                    s->objs[i].pose->ik_target_obj[b] = (tgt < s->count) ? remap[tgt] : -1;
+                }
+            }
+        }
     }
 
     if (s->selected >= 0 && s->selected < s->count) {
@@ -194,6 +217,19 @@ int scene_duplicate(Scene *s, int idx) {
     return new_idx;
 }
 
+static Mat4 scene_bone_offset_matrix(const Scene *s, int child_idx) {
+    if (child_idx < 0 || child_idx >= s->count) return m4_identity();
+    int p = s->objs[child_idx].parent;
+    int pb = s->objs[child_idx].parent_bone;
+    if (p < 0 || p >= s->count || pb < 0) return m4_identity();
+    const SceneObject *po = &s->objs[p];
+    if (!po->pose) return m4_identity();
+    const Mesh *pm = mesh_resolve(po->shape, po->custom_mesh_id);
+    if (!pm || !pm->skel || pb >= pm->skel->count) return m4_identity();
+    pose_compute_matrices(pm->skel, po->pose);
+    return po->pose->bone_model[pb];
+}
+
 Mat4 scene_local_matrix(const Scene *s, int idx) {
     if (idx < 0 || idx >= s->count) return m4_identity();
     const SceneObject *o = &s->objs[idx];
@@ -204,20 +240,100 @@ Mat4 scene_parent_world_matrix(const Scene *s, int idx) {
     if (idx < 0 || idx >= s->count) return m4_identity();
     int p = s->objs[idx].parent;
     if (p < 0 || p >= s->count) return m4_identity();
-    return scene_world_matrix(s, p);
+    Mat4 pw = scene_world_matrix(s, p);
+    return m4_mul(pw, scene_bone_offset_matrix(s, idx));
 }
 
 Mat4 scene_world_matrix(const Scene *s, int idx) {
     if (idx < 0 || idx >= s->count) return m4_identity();
     Mat4 m = scene_local_matrix(s, idx);
+    int cur = idx;
     int p = s->objs[idx].parent;
     int guard = 0;
     while (p >= 0 && p < s->count && guard < 32) {
+        m = m4_mul(scene_bone_offset_matrix(s, cur), m);
         m = m4_mul(scene_local_matrix(s, p), m);
+        cur = p;
         p = s->objs[p].parent;
         guard++;
     }
     return m;
+}
+
+void scene_update_ik_constraints(Scene *s) {
+    if (!s) return;
+    for (int i = 0; i < s->count; i++) {
+        SceneObject *o = &s->objs[i];
+        if (!o->visible || !o->pose) continue;
+        const Mesh *m = mesh_resolve(o->shape, o->custom_mesh_id);
+        if (!m || !m->skel || m->skel->count <= 0) continue;
+
+        Mat4 obj_w = scene_world_matrix(s, i);
+        for (int b = 0; b < m->skel->count; b++) {
+            int tgt = o->pose->ik_target_obj[b];
+            if (tgt < 0) continue;
+            if (tgt >= s->count || tgt == i) {
+                o->pose->ik_target_obj[b] = -1;
+                continue;
+            }
+            if (scene_is_ancestor(s, i, tgt)) continue;
+
+            Mat4 tgt_w = scene_world_matrix(s, tgt);
+            Vec3 target_world = v3(tgt_w.m[12], tgt_w.m[13], tgt_w.m[14]);
+            int ch = o->pose->ik_chain_len[b];
+            if (ch < 1) ch = 1;
+            if (ch > 12) ch = 12;
+            pose_solve_ik(m->skel, o->pose, obj_w, b, target_world, ch);
+        }
+    }
+}
+
+bool scene_any_anim_playing(const Scene *s) {
+    if (!s) return false;
+    for (int i = 0; i < s->count; i++) {
+        const SceneObject *o = &s->objs[i];
+        if (o->pose && o->anim.playing && o->anim.clip_idx >= 0) return true;
+    }
+    return false;
+}
+
+void scene_update_animations(Scene *s, float dt) {
+    if (!s) return;
+    for (int i = 0; i < s->count; i++) {
+        SceneObject *o = &s->objs[i];
+        if (!o->pose || o->anim.clip_idx < 0) continue;
+        const Mesh *m = mesh_resolve(o->shape, o->custom_mesh_id);
+        if (!m || !m->skel || o->anim.clip_idx >= m->anims.count) {
+            o->anim.clip_idx = -1;
+            o->anim.playing = false;
+            continue;
+        }
+        const AnimClip *clip = &m->anims.clips[o->anim.clip_idx];
+        if (!o->anim.playing) continue;
+
+        float spd = (o->anim.speed != 0.0f) ? o->anim.speed : 1.0f;
+        o->anim.time += dt * spd;
+        if (clip->duration > 1e-4f) {
+            if (o->anim.time > clip->duration) {
+                if (o->anim.loop) {
+                    o->anim.time = fmodf(o->anim.time, clip->duration);
+                } else {
+                    o->anim.time = clip->duration;
+                    o->anim.playing = false;
+                }
+            } else if (o->anim.time < 0.0f) {
+                if (o->anim.loop) {
+                    o->anim.time = clip->duration + fmodf(o->anim.time, clip->duration);
+                } else {
+                    o->anim.time = 0.0f;
+                    o->anim.playing = false;
+                }
+            }
+        } else {
+            o->anim.time = 0.0f;
+        }
+        anim_sample_clip(clip, m->skel, m->norm_scale, o->anim.time, o->pose);
+    }
 }
 
 int scene_pick(const Scene *s, Ray world_ray) {
@@ -230,11 +346,47 @@ int scene_pick(const Scene *s, Ray world_ray) {
         const Mesh *mesh = mesh_resolve(s->objs[i].shape, s->objs[i].custom_mesh_id);
         Mat4 model = scene_world_matrix(s, i);
         float d = 0.0f;
-        if (mesh_raycast(mesh, model, world_ray, &d)) {
-            if (d < best_dist) {
-                best_dist = d;
-                best_idx = i;
+        bool hit = false;
+
+        if (s->objs[i].pose && s->objs[i].pose->skin_buf &&
+            s->objs[i].pose->skin_vert_count == mesh->tri_count * 3 &&
+            mesh->tri_count > 0) {
+            Mat4 inv;
+            if (m4_inverse(model, &inv)) {
+                Ray lr;
+                lr.origin = m4_mul_point(inv, world_ray.origin);
+                lr.dir = m4_mul_dir(inv, world_ray.dir);
+                float dlen = v3_len(lr.dir);
+                if (dlen > 1e-6f) {
+                    lr.dir = v3_scale(lr.dir, 1.0f / dlen);
+                    float best_t = 1e30f;
+                    const float *sb = s->objs[i].pose->skin_buf;
+                    for (int t = 0; t < mesh->tri_count; t++) {
+                        int o0 = (t * 3 + 0) * 8;
+                        int o1 = (t * 3 + 1) * 8;
+                        int o2 = (t * 3 + 2) * 8;
+                        Vec3 v0 = v3(sb[o0], sb[o0 + 1], sb[o0 + 2]);
+                        Vec3 v1 = v3(sb[o1], sb[o1 + 1], sb[o1 + 2]);
+                        Vec3 v2 = v3(sb[o2], sb[o2 + 1], sb[o2 + 2]);
+                        float ht;
+                        if (ray_triangle(lr, v0, v1, v2, &ht) && ht < best_t) {
+                            best_t = ht;
+                            hit = true;
+                        }
+                    }
+                    if (hit) {
+                        Vec3 wh = m4_mul_point(model, v3_add(lr.origin, v3_scale(lr.dir, best_t)));
+                        d = v3_len(v3_sub(wh, world_ray.origin));
+                    }
+                }
             }
+        } else {
+            hit = mesh_raycast(mesh, model, world_ray, &d);
+        }
+
+        if (hit && d < best_dist) {
+            best_dist = d;
+            best_idx = i;
         }
     }
     return best_idx;

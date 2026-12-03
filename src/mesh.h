@@ -3,6 +3,7 @@
 
 #include "math3d.h"
 #include "rig.h"
+#include "anim.h"
 
 typedef enum {
     SHAPE_EMPTY = 0,
@@ -14,6 +15,8 @@ typedef enum {
     SHAPE_PYRAMID,
     SHAPE_TORUS,
     SHAPE_FIGHTER,
+    SHAPE_GRASS,
+    SHAPE_TREE,
     SHAPE_CUSTOM,
     SHAPE_COUNT
 } ShapeType;
@@ -67,6 +70,11 @@ typedef struct Mesh {
     Skeleton *skel;
     SkinVert *skin_verts;
     int skin_vert_cap;
+
+    /* Animations + normalization scale used when sampling bone translations */
+    AnimLibrary anims;
+    float norm_scale;
+    bool alpha_cutout;
 } Mesh;
 
 void meshes_init(void);
@@ -81,6 +89,8 @@ const char *mesh_custom_tex_path(int custom_id);
 int         mesh_find_custom_by_path(const char *filepath);
 int  mesh_import_file(const char *filepath, char *out_name, int out_name_cap);
 bool mesh_set_custom_texture(int custom_id, const char *img_path);
+int  mesh_add_anim_file(ShapeType type, int custom_id, const char *filepath);
+Mesh *mesh_resolve_mut(ShapeType type, int custom_id);
 void mesh_add_submesh(Mesh *m, int tri_start, int tri_count, unsigned int tex_id,
                       const float *color3);
 const char *shape_type_name(ShapeType type);
