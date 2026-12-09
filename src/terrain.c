@@ -333,6 +333,7 @@ const char *terrain_brush_name(TerrainBrushMode mode) {
 }
 
 float terrain_sample_height(const Terrain *t, float x, float z) {
+    if (!t) return 0.0f;
     float gx = (x + TERRAIN_HALF) / TERRAIN_CELL;
     float gz = (z + TERRAIN_HALF) / TERRAIN_CELL;
     if (gx < 0.0f || gz < 0.0f || gx >= (float)(TERRAIN_GRID_N - 1) || gz >= (float)(TERRAIN_GRID_N - 1)) {
@@ -351,6 +352,16 @@ float terrain_sample_height(const Terrain *t, float x, float z) {
     float a = h00 + (h10 - h00) * tx;
     float b = h01 + (h11 - h01) * tx;
     return a + (b - a) * tz;
+}
+
+Vec3 terrain_sample_normal(const Terrain *t, float x, float z) {
+    if (!t) return v3(0.0f, 1.0f, 0.0f);
+    const float d = 0.25f;
+    float hL = terrain_sample_height(t, x - d, z);
+    float hR = terrain_sample_height(t, x + d, z);
+    float hD = terrain_sample_height(t, x, z - d);
+    float hU = terrain_sample_height(t, x, z + d);
+    return v3_norm(v3(hL - hR, 2.0f * d, hD - hU));
 }
 
 bool terrain_raycast(const Terrain *t, Ray r, float max_dist, Vec3 *out_hit) {

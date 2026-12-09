@@ -10,6 +10,7 @@
 #include <windowsx.h>
 
 #include "gizmo.h"
+#include "gvhmr_net.h"
 #include "math3d.h"
 #include "mesh.h"
 #include "project.h"
@@ -26,6 +27,7 @@ static Terrain g_terrain;
 static SkySystem g_sky;
 static UIState g_ui;
 static HistoryState g_history;
+static GvhmrClient *g_gvhmr = NULL;
 static char g_project_path[MAX_PATH] = "";
 static bool g_last_title_dirty = false;
 static char g_last_title_path[MAX_PATH] = "";
@@ -450,8 +452,8 @@ static bool add_anim_to_selected(HWND hwnd, const char *anim_path) {
     o->anim.speed = 1.0f;
   o->anim.playing = true;
   if (first_new < m->anims.count) {
-    anim_sample_clip(&m->anims.clips[first_new], m->skel, m->norm_scale, 0.0f,
-                     o->pose);
+    anim_sample_clip_ex(&m->anims.clips[first_new], m->skel, m->norm_scale, 0.0f,
+                        !o->anim.disable_hands, o->pose);
   }
   (void)hwnd;
   return true;
@@ -488,6 +490,73 @@ static void open_anim_dialog(HWND hwnd) {
                   "(.fbx), GLB (.glb), PS2 Anim (.ps2anim).",
                   "Animation Load Error", MB_OK | MB_ICONWARNING);
     }
+  }
+}
+
+static bool str_ends_ci(const char *s, const char *ext);
+
+static bool is_video_file(const char *path) {
+  return str_ends_ci(path, ".mp4") || str_ends_ci(path, ".mov") ||
+         str_ends_ci(path, ".avi") || str_ends_ci(path, ".webm") ||
+         str_ends_ci(path, ".mkv");
+}
+
+static void make_clip_name_from_path(const char *path, char *out, int cap) {
+  const char *a = strrchr(path, '\\');
+  const char *b = strrchr(path, '/');
+  const char *base = (a && b) ? ((a > b) ? a + 1 : b + 1) : (a ? a + 1 : (b ? b + 1 : path));
+  snprintf(out, (size_t)cap, "%s", base);
+  char *dot = strrchr(out, '.');
+  if (dot) *dot = '\0';
+  for (int i = 0; out[i]; i++) {
+    if (!isalnum((unsigned char)out[i]) && out[i] != '_' && out[i] != '-') out[i] = '_';
+  }
+  if (!out[0]) snprintf(out, (size_t)cap, "Video_MoCap");
+}
+
+static bool submit_video_to_selected(HWND hwnd, const char *video_path) {
+  if (!g_gvhmr || g_scene.selected < 0 || g_scene.selected >= g_scene.count) return false;
+  SceneObject *o = &g_scene.objs[g_scene.selected];
+  const Mesh *m = mesh_resolve(o->shape, o->custom_mesh_id);
+  if (!o->pose || !m || !m->skel || m->skel->count <= 0) {
+    MessageBoxA(hwnd, "Select a rigged character (Mixamo FBX/GLB or Fighter) first.",
+                "Video to Animation", MB_OK | MB_ICONINFORMATION);
+    return false;
+  }
+  char cname[48];
+  make_clip_name_from_path(video_path, cname, sizeof(cname));
+  if (!gvhmr_submit_video_async(g_gvhmr, g_scene.selected, video_path, cname, !o->anim.disable_hands)) {
+    MessageBoxA(hwnd, "A Video -> Anim GVHMR job is already running.",
+                "Video to Animation", MB_OK | MB_ICONINFORMATION);
+    return false;
+  }
+  return true;
+}
+
+static void open_video_anim_dialog(HWND hwnd) {
+  if (g_scene.selected < 0 || g_scene.selected >= g_scene.count) return;
+  SceneObject *o = &g_scene.objs[g_scene.selected];
+  const Mesh *m = mesh_resolve(o->shape, o->custom_mesh_id);
+  if (!o->pose || !m || !m->skel) {
+    MessageBoxA(hwnd, "Select a rigged character first to convert a video to animation.",
+                "Video to Animation", MB_OK | MB_ICONINFORMATION);
+    return;
+  }
+
+  char file_buf[MAX_PATH] = {0};
+  OPENFILENAMEA ofn;
+  memset(&ofn, 0, sizeof(ofn));
+  ofn.lStructSize = sizeof(ofn);
+  ofn.hwndOwner = hwnd;
+  ofn.lpstrFilter = "Videos (*.mp4;*.mov;*.avi;*.webm;*.mkv)\0*.mp4;*.mov;*.avi;*.webm;*.mkv\0"
+                    "All Files (*.*)\0*.*\0";
+  ofn.lpstrFile = file_buf;
+  ofn.nMaxFile = sizeof(file_buf);
+  ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+  ofn.lpstrTitle = "Select Video for GVHMR Character Animation";
+
+  if (GetOpenFileNameA(&ofn)) {
+    submit_video_to_selected(hwnd, file_buf);
   }
 }
 
@@ -986,6 +1055,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam,
             MessageBoxA(hwnd, "Select a rigged character first to load .ps2anim.",
                         "Animation Load", MB_OK | MB_ICONINFORMATION);
           }
+        } else if (is_video_file(path)) {
+          submit_video_to_selected(hwnd, path);
         } else if (is_image_file(path)) {
           apply_texture_to_selected(hwnd, path);
         } else {
@@ -1052,6 +1123,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
   cam_reset();
   history_init(&g_history, &g_scene, &g_terrain, &g_sky, &g_settings);
   sync_history_flags(hwnd);
+  g_gvhmr = gvhmr_create();
 
   LARGE_INTEGER freq, prev_t;
   QueryPerformanceFrequency(&freq);
@@ -1121,6 +1193,56 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
     if (g_settings.add_anim_req) {
       g_settings.add_anim_req = false;
       open_anim_dialog(hwnd);
+    }
+    if (g_settings.video_anim_req) {
+      g_settings.video_anim_req = false;
+      open_video_anim_dialog(hwnd);
+    }
+    if (g_settings.gvhmr_sync_req) {
+      g_settings.gvhmr_sync_req = false;
+      if (g_gvhmr) gvhmr_refresh_status_async(g_gvhmr);
+    }
+    if (g_gvhmr) {
+      GvhmrUiSnapshot gs;
+      GvhmrResult *gres = NULL;
+      char gerr[256] = {0};
+      bool done = gvhmr_poll(g_gvhmr, &gs, &gres, gerr, sizeof(gerr));
+      g_settings.gvhmr_online = gs.api_online;
+      g_settings.gvhmr_busy = gs.job_active || gs.syncing;
+      snprintf(g_settings.gvhmr_status, sizeof(g_settings.gvhmr_status), "%.127s", gs.status_line);
+      snprintf(g_settings.gvhmr_detail, sizeof(g_settings.gvhmr_detail), "%.159s", gs.detail_line);
+      if (done) {
+        if (gres) {
+          int tidx = (gres->target_obj_idx >= 0 && gres->target_obj_idx < g_scene.count)
+                         ? gres->target_obj_idx
+                         : g_scene.selected;
+          if (tidx >= 0 && tidx < g_scene.count) {
+            SceneObject *to = &g_scene.objs[tidx];
+            Mesh *tm = mesh_resolve_mut(to->shape, to->custom_mesh_id);
+            if (to->pose && tm && tm->skel && tm->skel->count > 0) {
+              CreateDirectoryA("anims", NULL);
+              char spath[MAX_PATH];
+              snprintf(spath, sizeof(spath), "anims\\gvhmr_%s.ps2anim", gres->clip_name);
+              int ci = anim_retarget_gvhmr_to_lib(gres, tm->skel, tm->bounds_min.y,
+                                                  gres->clip_name, spath, &tm->anims);
+              if (ci >= 0) {
+                to->anim.clip_idx = ci;
+                to->anim.time = 0.0f;
+                to->anim.loop = true;
+                if (to->anim.speed <= 0.0f) to->anim.speed = 1.0f;
+                to->anim.playing = true;
+                anim_sample_clip_ex(&tm->anims.clips[ci], tm->skel, tm->norm_scale, 0.0f,
+                                    !to->anim.disable_hands, to->pose);
+                scene_apply_ground_ik(&g_scene, tidx, &g_terrain, 0.0f);
+                g_scene.selected = tidx;
+              }
+            }
+          }
+          gvhmr_result_free(gres);
+        } else if (gerr[0]) {
+          MessageBoxA(hwnd, gerr, "GVHMR Video-to-Anim Error", MB_OK | MB_ICONWARNING);
+        }
+      }
     }
     if (g_settings.frame_sel_req) {
       if (g_scene.selected >= 0 && g_scene.selected < g_scene.count) {
@@ -1379,7 +1501,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
     }
 
     /* Advance character skeletal animations, solve IK pins, update 3D wind foliage */
-    scene_update_animations(&g_scene, dt);
+    scene_update_animations_ex(&g_scene, &g_terrain, dt);
     scene_update_ik_constraints(&g_scene);
     terrain_update_grass(&g_terrain, g_cam.target, dt);
     terrain_update_trees(&g_terrain, g_cam.target, dt);
@@ -1413,6 +1535,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
 
   if (g_ps2_tex)
     glDeleteTextures(1, &g_ps2_tex);
+  gvhmr_destroy(g_gvhmr);
+  g_gvhmr = NULL;
   history_free(&g_history);
   sky_free(&g_sky);
   terrain_free(&g_terrain);

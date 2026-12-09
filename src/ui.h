@@ -33,6 +33,12 @@ typedef struct {
     bool import_model_req;
     bool load_tex_req;
     bool add_anim_req;
+    bool video_anim_req;
+    bool gvhmr_sync_req;
+    bool gvhmr_online;
+    bool gvhmr_busy;
+    char gvhmr_status[128];
+    char gvhmr_detail[160];
     bool save_req;
     bool save_as_req;
     bool load_req;

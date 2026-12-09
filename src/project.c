@@ -114,6 +114,8 @@ static bool snapshot_matches_live(const ProjectSnapshot *s, const Scene *scene,
             a->permanent != b->permanent || a->parent != b->parent ||
             a->parent_bone != b->parent_bone) return false;
         if (a->anim.clip_idx != b->anim.clip_idx || a->anim.loop != b->anim.loop ||
+            a->anim.disable_hands != b->anim.disable_hands ||
+            a->anim.disable_ground_ik != b->anim.disable_ground_ik ||
             a->anim.speed != b->anim.speed || a->anim.time != b->anim.time) return false;
         if (memcmp(&a->pos, &b->pos, sizeof(Vec3)) != 0) return false;
         if (memcmp(&a->rot, &b->rot, sizeof(Vec3)) != 0) return false;
@@ -399,7 +401,12 @@ bool project_save_file(const char *path, const Scene *scene, const Terrain *terr
 
         /* v3: Object animation player & external animation files */
         int32_t aclip = (int32_t)o->anim.clip_idx;
-        uint8_t aflags[2] = { (uint8_t)(o->anim.playing ? 1 : 0), (uint8_t)(o->anim.loop ? 1 : 0) };
+        uint8_t aflags[2] = {
+            (uint8_t)(o->anim.playing ? 1 : 0),
+            (uint8_t)((o->anim.loop ? 1 : 0) |
+                      (o->anim.disable_hands ? 2 : 0) |
+                      (o->anim.disable_ground_ik ? 4 : 0))
+        };
         ok = ok && write_exact(f, &aclip, sizeof(aclip));
         ok = ok && write_exact(f, aflags, sizeof(aflags));
         ok = ok && write_exact(f, &o->anim.time, sizeof(float));
@@ -630,7 +637,9 @@ bool project_load_file(const char *path, Scene *scene, Terrain *terrain,
                 const Mesh *cm = mesh_resolve(o->shape, o->custom_mesh_id);
                 o->anim.clip_idx = (cm && aclip >= 0 && aclip < cm->anims.count) ? aclip : -1;
                 o->anim.playing = (o->anim.clip_idx >= 0) && (aflags[0] != 0);
-                o->anim.loop = (aflags[1] != 0);
+                o->anim.loop = (aflags[1] & 1) != 0;
+                o->anim.disable_hands = (aflags[1] & 2) != 0;
+                o->anim.disable_ground_ik = (aflags[1] & 4) != 0;
                 o->anim.time = atime;
                 o->anim.speed = (aspeed != 0.0f) ? aspeed : 1.0f;
             }

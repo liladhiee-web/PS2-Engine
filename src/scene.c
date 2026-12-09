@@ -1,4 +1,5 @@
 #include "scene.h"
+#include "terrain.h"
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -297,7 +298,26 @@ bool scene_any_anim_playing(const Scene *s) {
     return false;
 }
 
-void scene_update_animations(Scene *s, float dt) {
+static RigGroundSample scene_terrain_ground_sample(const void *ctx, float wx, float wz) {
+    const Terrain *t = (const Terrain *)ctx;
+    RigGroundSample gs;
+    gs.y = t ? terrain_sample_height(t, wx, wz) : 0.0f;
+    gs.normal = t ? terrain_sample_normal(t, wx, wz) : v3(0.0f, 1.0f, 0.0f);
+    return gs;
+}
+
+void scene_apply_ground_ik(const Scene *s, int obj_idx, const struct Terrain *t, float dt) {
+    if (!s || obj_idx < 0 || obj_idx >= s->count) return;
+    const SceneObject *o = &s->objs[obj_idx];
+    if (!o->pose || o->anim.disable_ground_ik) return;
+    const Mesh *m = mesh_resolve(o->shape, o->custom_mesh_id);
+    if (!m || !m->skel || m->skel->count <= 0) return;
+    Mat4 obj_world = scene_world_matrix(s, obj_idx);
+    pose_solve_aaa_ground_ik(m->skel, o->pose, obj_world, m->bounds_min.y, dt,
+                             scene_terrain_ground_sample, t);
+}
+
+void scene_update_animations_ex(Scene *s, const struct Terrain *t, float dt) {
     if (!s) return;
     for (int i = 0; i < s->count; i++) {
         SceneObject *o = &s->objs[i];
@@ -332,8 +352,15 @@ void scene_update_animations(Scene *s, float dt) {
         } else {
             o->anim.time = 0.0f;
         }
-        anim_sample_clip(clip, m->skel, m->norm_scale, o->anim.time, o->pose);
+        anim_sample_clip_ex(clip, m->skel, m->norm_scale, o->anim.time, !o->anim.disable_hands, o->pose);
+        if (!o->anim.disable_ground_ik) {
+            scene_apply_ground_ik(s, i, t, fabsf(dt * spd));
+        }
     }
+}
+
+void scene_update_animations(Scene *s, float dt) {
+    scene_update_animations_ex(s, NULL, dt);
 }
 
 int scene_pick(const Scene *s, Ray world_ray) {

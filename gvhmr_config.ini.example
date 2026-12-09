@@ -1,0 +1,11 @@
+# Optional configuration file for PS2-Engine GVHMR Video-to-Animation
+# Copy this file to "gvhmr_config.ini" next to ps2_engine.exe if needed.
+
+# Firebase Realtime Database JSON node URL (default already points to buymepuri):
+firebase_url=https://buymepuri-default-rtdb.asia-southeast1.firebasedatabase.app/ps2_gvhmr.json
+
+# Optional Firebase Database Secret / ID token (if RTDB rules are locked / returning 401):
+firebase_auth=
+
+# Optional manual Cloudflare URL override (leave blank to auto-read from Firebase RTDB):
+api_url_override=

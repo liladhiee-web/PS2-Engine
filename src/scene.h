@@ -41,8 +41,11 @@ bool scene_is_ancestor(const Scene *s, int ancestor, int node);
 Mat4 scene_local_matrix(const Scene *s, int idx);
 Mat4 scene_world_matrix(const Scene *s, int idx);
 Mat4 scene_parent_world_matrix(const Scene *s, int idx);
+struct Terrain;
 void scene_update_ik_constraints(Scene *s);
+void scene_apply_ground_ik(const Scene *s, int obj_idx, const struct Terrain *t, float dt);
 void scene_update_animations(Scene *s, float dt);
+void scene_update_animations_ex(Scene *s, const struct Terrain *t, float dt);
 bool scene_any_anim_playing(const Scene *s);
 int  scene_pick(const Scene *s, Ray world_ray);
 

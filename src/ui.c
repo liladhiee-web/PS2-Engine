@@ -1407,9 +1407,20 @@ void ui_draw_and_update(UIState *ui, Scene *scene, GizmoState *gizmo,
 
       /* --- ANIMATION PLAYER & FILE LOADER --- */
       char an_hdr[48];
-      snprintf(an_hdr, sizeof(an_hdr), "ANIMATION (%d clips)",
+      snprintf(an_hdr, sizeof(an_hdr), "ANIM (%d)",
                sel_mesh->anims.count);
       draw_text(ui, ix + 10, iy + 2, 0.45f, 0.88f, 0.96f, an_hdr);
+      bool gik_on = !obj->anim.disable_ground_ik;
+      if (ui_button(ui, ix + 86, iy - 1, 102, 20,
+                    gik_on ? "GroundIK:ON" : "GroundIK:OFF", gik_on)) {
+        obj->anim.disable_ground_ik = !obj->anim.disable_ground_ik;
+        if (obj->anim.clip_idx >= 0 && obj->anim.clip_idx < sel_mesh->anims.count) {
+          anim_sample_clip_ex(&sel_mesh->anims.clips[obj->anim.clip_idx], skel,
+                              sel_mesh->norm_scale, obj->anim.time,
+                              !obj->anim.disable_hands, obj->pose);
+          scene_apply_ground_ik(scene, scene->selected, terrain, 0.0f);
+        }
+      }
       if (ui_button(ui, ix + UI_RIGHT_W - 76, iy - 1, 64, 20, "+Anim...",
                     false)) {
         settings->add_anim_req = true;
@@ -1446,8 +1457,10 @@ void ui_draw_and_update(UIState *ui, Scene *scene, GizmoState *gizmo,
         }
         if (clip_changed && obj->anim.clip_idx >= 0) {
           obj->anim.time = 0.0f;
-          anim_sample_clip(&sel_mesh->anims.clips[obj->anim.clip_idx], skel,
-                           sel_mesh->norm_scale, 0.0f, obj->pose);
+          anim_sample_clip_ex(&sel_mesh->anims.clips[obj->anim.clip_idx], skel,
+                              sel_mesh->norm_scale, 0.0f,
+                              !obj->anim.disable_hands, obj->pose);
+          scene_apply_ground_ik(scene, scene->selected, terrain, 0.0f);
         }
         iy += 25;
 
@@ -1461,7 +1474,9 @@ void ui_draw_and_update(UIState *ui, Scene *scene, GizmoState *gizmo,
           if (ui_button(ui, ix + 68, iy, 46, 22, "Stop", false)) {
             obj->anim.playing = false;
             obj->anim.time = 0.0f;
-            anim_sample_clip(ac, skel, sel_mesh->norm_scale, 0.0f, obj->pose);
+            anim_sample_clip_ex(ac, skel, sel_mesh->norm_scale, 0.0f,
+                                !obj->anim.disable_hands, obj->pose);
+            scene_apply_ground_ik(scene, scene->selected, terrain, 0.0f);
           }
           if (ui_button(ui, ix + 118, iy, 46, 22,
                         obj->anim.loop ? "Loop" : "Once", obj->anim.loop)) {
@@ -1491,8 +1506,9 @@ void ui_draw_and_update(UIState *ui, Scene *scene, GizmoState *gizmo,
               if (frac > 1.0f)
                 frac = 1.0f;
               obj->anim.time = frac * ac->duration;
-              anim_sample_clip(ac, skel, sel_mesh->norm_scale, obj->anim.time,
-                               obj->pose);
+              anim_sample_clip_ex(ac, skel, sel_mesh->norm_scale, obj->anim.time,
+                                  !obj->anim.disable_hands, obj->pose);
+              scene_apply_ground_ik(scene, scene->selected, terrain, 0.0f);
             } else {
               ui->scrub_field_id = -1;
             }
@@ -1521,6 +1537,50 @@ void ui_draw_and_update(UIState *ui, Scene *scene, GizmoState *gizmo,
                   "No clips yet. Click +Anim...");
         iy += 20;
       }
+
+      /* --- VIDEO TO ANIMATION (GVHMR COLAB + FIREBASE) --- */
+      iy += 4;
+      draw_rect(ix + 10, iy, UI_RIGHT_W - 22, 1, 0.24f, 0.26f, 0.32f, 1.0f);
+      iy += 7;
+      draw_text(ui, ix + 10, iy, 0.50f, 0.92f, 0.70f, "VIDEO -> ANIM");
+      bool hands_on = !obj->anim.disable_hands;
+      if (ui_button(ui, ix + UI_RIGHT_W - 126, iy - 2, 68, 18,
+                    hands_on ? "Hands:ON" : "Hands:OFF", hands_on)) {
+        obj->anim.disable_hands = !obj->anim.disable_hands;
+        if (obj->anim.clip_idx >= 0 && obj->anim.clip_idx < ccnt) {
+          anim_sample_clip_ex(&sel_mesh->anims.clips[obj->anim.clip_idx], skel,
+                              sel_mesh->norm_scale, obj->anim.time,
+                              !obj->anim.disable_hands, obj->pose);
+          scene_apply_ground_ik(scene, scene->selected, terrain, 0.0f);
+        } else if (obj->anim.disable_hands) {
+          anim_clear_hand_pose(skel, obj->pose);
+        }
+      }
+      if (ui_button_ex(ui, ix + UI_RIGHT_W - 54, iy - 2, 42, 18, "Sync",
+                       false, !settings->gvhmr_busy)) {
+        settings->gvhmr_sync_req = true;
+      }
+      iy += 19;
+
+      float st_r = settings->gvhmr_online ? 0.42f : (settings->gvhmr_busy ? 0.96f : 0.92f);
+      float st_g = settings->gvhmr_online ? 0.92f : (settings->gvhmr_busy ? 0.78f : 0.54f);
+      float st_b = settings->gvhmr_online ? 0.56f : (settings->gvhmr_busy ? 0.32f : 0.45f);
+      draw_text(ui, ix + 10, iy, st_r, st_g, st_b,
+                settings->gvhmr_status[0] ? settings->gvhmr_status : "Checking Colab...");
+      iy += 16;
+      if (settings->gvhmr_detail[0]) {
+        char det[36];
+        snprintf(det, sizeof(det), "%.34s", settings->gvhmr_detail);
+        draw_text(ui, ix + 10, iy, 0.58f, 0.64f, 0.72f, det);
+        iy += 16;
+      }
+      if (ui_button_ex(ui, ix + 10, iy, UI_RIGHT_W - 22, 24,
+                       settings->gvhmr_busy ? "Processing Video (GVHMR)..."
+                                            : "Upload Video -> Character Anim...",
+                       settings->gvhmr_busy, !settings->gvhmr_busy)) {
+        settings->video_anim_req = true;
+      }
+      iy += 28;
     }
 
     if (ui_button(ui, ix + 10, iy, UI_RIGHT_W - 22, 24, "Focus Selected [F]",

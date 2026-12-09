@@ -180,6 +180,16 @@ BonePose *pose_clone(const BonePose *src) {
     memcpy(p->ik_chain_len, src->ik_chain_len, sizeof(p->ik_chain_len));
     memcpy(p->bone_model, src->bone_model, sizeof(p->bone_model));
     memcpy(p->skin_mats, src->skin_mats, sizeof(p->skin_mats));
+    p->ik_smooth_pelvis = src->ik_smooth_pelvis;
+    p->ik_smooth_foot_y[0] = src->ik_smooth_foot_y[0];
+    p->ik_smooth_foot_y[1] = src->ik_smooth_foot_y[1];
+    p->ik_lock_pos[0] = src->ik_lock_pos[0];
+    p->ik_lock_pos[1] = src->ik_lock_pos[1];
+    p->ik_prev_anim_foot[0] = src->ik_prev_anim_foot[0];
+    p->ik_prev_anim_foot[1] = src->ik_prev_anim_foot[1];
+    p->ik_lock_weight[0] = src->ik_lock_weight[0];
+    p->ik_lock_weight[1] = src->ik_lock_weight[1];
+    p->ik_state_valid = src->ik_state_valid;
     p->dirty = true;
     p->skin_vbo = 0;
     p->skin_buf = NULL;
@@ -206,6 +216,16 @@ void pose_reset(BonePose *pose) {
         pose->ik_target_obj[i] = -1;
         pose->ik_chain_len[i] = 3;
     }
+    pose->ik_smooth_pelvis = 0.0f;
+    pose->ik_smooth_foot_y[0] = 0.0f;
+    pose->ik_smooth_foot_y[1] = 0.0f;
+    pose->ik_lock_pos[0] = v3(0, 0, 0);
+    pose->ik_lock_pos[1] = v3(0, 0, 0);
+    pose->ik_prev_anim_foot[0] = v3(0, 0, 0);
+    pose->ik_prev_anim_foot[1] = v3(0, 0, 0);
+    pose->ik_lock_weight[0] = 0.0f;
+    pose->ik_lock_weight[1] = 0.0f;
+    pose->ik_state_valid = false;
     pose->dirty = true;
 }
 
@@ -300,6 +320,402 @@ void pose_solve_ik(const Skeleton *skel, BonePose *pose, Mat4 obj_world,
             pose_compute_matrices(skel, pose);
         }
     }
+    pose->dirty = true;
+}
+
+/* --------------------------------------------------------------------------
+ * AAA Runtime Ground Foot IK
+ * -------------------------------------------------------------------------- */
+
+static bool bone_name_eq_norm(const char *a, const char *b) {
+    if (!a || !b) return false;
+    if (_strnicmp(a, "mixamorig:", 10) == 0) a += 10;
+    else if (_strnicmp(a, "mixamorig_", 10) == 0) a += 10;
+    if (_strnicmp(b, "mixamorig:", 10) == 0) b += 10;
+    else if (_strnicmp(b, "mixamorig_", 10) == 0) b += 10;
+
+    while (*a || *b) {
+        while (*a == '_' || *a == ' ' || *a == '-') a++;
+        while (*b == '_' || *b == ' ' || *b == '-') b++;
+        char ca = *a, cb = *b;
+        if (ca >= 'A' && ca <= 'Z') ca += 'a' - 'A';
+        if (cb >= 'A' && cb <= 'Z') cb += 'a' - 'A';
+        if (ca != cb) return false;
+        if (ca) { a++; b++; }
+    }
+    return true;
+}
+
+static int find_bone_aliases(const Skeleton *skel, const char *const *names, int count) {
+    if (!skel || !names) return -1;
+    for (int n = 0; n < count; n++) {
+        for (int i = 0; i < skel->count; i++) {
+            if (bone_name_eq_norm(skel->bones[i].name, names[n])) return i;
+        }
+    }
+    return -1;
+}
+
+static void compute_rest_bone_positions(const Skeleton *skel, Vec3 out_pos[MAX_BONES]) {
+    Mat4 rest_m[MAX_BONES];
+    bool done[MAX_BONES] = {false};
+    for (int pass = 0; pass < skel->count; pass++) {
+        bool prog = false;
+        for (int i = 0; i < skel->count; i++) {
+            if (done[i]) continue;
+            int par = skel->bones[i].parent;
+            if (par >= 0 && par < skel->count && !done[par]) continue;
+            const Bone *b = &skel->bones[i];
+            Mat4 local = m4_mul(m4_translate(b->rest_pos),
+                                m4_mul(q_to_mat4(b->rest_rot), m4_scale(b->rest_scale)));
+            rest_m[i] = (par >= 0 && par < skel->count) ? m4_mul(rest_m[par], local) : local;
+            out_pos[i] = v3(rest_m[i].m[12], rest_m[i].m[13], rest_m[i].m[14]);
+            done[i] = true;
+            prog = true;
+        }
+        if (!prog) break;
+    }
+}
+
+static void set_bone_obj_rot(const Skeleton *skel, BonePose *pose, int bi, Quat target_obj_q) {
+    if (bi < 0 || bi >= skel->count) return;
+    int par = skel->bones[bi].parent;
+    Quat par_obj_q = (par >= 0 && par < skel->count) ? q_from_mat4(pose->bone_model[par]) : q_ident();
+    Quat new_local_q = q_norm(q_mul(q_conj(par_obj_q), q_norm(target_obj_q)));
+    pose->local_rot_delta[bi] = q_norm(q_mul(q_conj(skel->bones[bi].rest_rot), new_local_q));
+}
+
+static Vec3 bone_pos_m(const BonePose *pose, int bi) {
+    return v3(pose->bone_model[bi].m[12], pose->bone_model[bi].m[13], pose->bone_model[bi].m[14]);
+}
+
+static Vec3 clamp_slope_normal(Vec3 n, float max_deg) {
+    Vec3 up = v3(0.0f, 1.0f, 0.0f);
+    n = v3_norm(n);
+    if (v3_len(n) < 0.1f || n.y <= 0.0f) return up;
+    float d = v3_dot(up, n);
+    if (d > 1.0f) d = 1.0f;
+    if (d < -1.0f) d = -1.0f;
+    float ang = acosf(d);
+    float max_rad = DEG2RAD(max_deg);
+    if (ang <= max_rad || ang < 1e-4f) return n;
+    Vec3 side = v3_sub(n, v3_scale(up, d));
+    float sl = v3_len(side);
+    if (sl < 1e-5f) return up;
+    side = v3_scale(side, 1.0f / sl);
+    return v3_norm(v3_add(v3_scale(up, cosf(max_rad)), v3_scale(side, sinf(max_rad))));
+}
+
+static void solve_two_bone_leg_ik(const Skeleton *skel, BonePose *pose,
+                                  int thigh_bi, int knee_bi, int foot_bi,
+                                  Vec3 target_obj, Vec3 fallback_fwd) {
+    pose_compute_matrices(skel, pose);
+    Vec3 A = bone_pos_m(pose, thigh_bi);
+    Vec3 B = bone_pos_m(pose, knee_bi);
+    Vec3 C = bone_pos_m(pose, foot_bi);
+
+    Vec3 vAB = v3_sub(B, A);
+    Vec3 vBC = v3_sub(C, B);
+    float L1 = v3_len(vAB);
+    float L2 = v3_len(vBC);
+    if (L1 < 1e-4f || L2 < 1e-4f) return;
+
+    Vec3 vAT = v3_sub(target_obj, A);
+    float dist = v3_len(vAT);
+    if (dist < 1e-5f) return;
+
+    /* Soft-IK extension clamp avoids straight-knee hyper-extension pop */
+    float min_reach = fabsf(L1 - L2) + 0.02f * (L1 + L2);
+    float max_reach = (L1 + L2) * 0.996f;
+    float d = dist;
+    if (d < min_reach) d = min_reach;
+    if (d > max_reach) d = max_reach;
+    Vec3 uAT = v3_scale(vAT, 1.0f / dist);
+
+    /* Preserve the animation's knee sagittal bend plane when significantly bent */
+    Vec3 vAC = v3_sub(C, A);
+    float lenAC = v3_len(vAC);
+    Vec3 perp_anim = v3(0, 0, 0);
+    if (lenAC > 1e-4f) {
+        Vec3 uAC = v3_scale(vAC, 1.0f / lenAC);
+        perp_anim = v3_sub(vAB, v3_scale(uAC, v3_dot(vAB, uAC)));
+    }
+    Vec3 pole_raw = (v3_len(perp_anim) > 0.015f * L1) ? perp_anim : fallback_fwd;
+    Vec3 pole = v3_sub(pole_raw, v3_scale(uAT, v3_dot(pole_raw, uAT)));
+    if (v3_len(pole) < 1e-4f) {
+        pole = v3_sub(fallback_fwd, v3_scale(uAT, v3_dot(fallback_fwd, uAT)));
+    }
+    if (v3_len(pole) < 1e-4f) {
+        Vec3 ortho = (fabsf(uAT.z) < 0.9f) ? v3(0, 0, 1) : v3(1, 0, 0);
+        pole = v3_cross(uAT, ortho);
+    }
+    pole = v3_norm(pole);
+
+    float cos_a = (L1 * L1 + d * d - L2 * L2) / (2.0f * L1 * d);
+    if (cos_a > 1.0f) cos_a = 1.0f;
+    if (cos_a < -1.0f) cos_a = -1.0f;
+    float sin_a = sqrtf(fmaxf(0.0f, 1.0f - cos_a * cos_a));
+
+    Vec3 B_new = v3_add(A, v3_add(v3_scale(uAT, L1 * cos_a), v3_scale(pole, L1 * sin_a)));
+    Vec3 T_clamped = v3_add(A, v3_scale(uAT, d));
+
+    Vec3 d_old = v3_norm(v3_sub(B, A));
+    Vec3 d_new = v3_norm(v3_sub(B_new, A));
+    Quat q_thigh_delta = q_from_to(d_old, d_new);
+    Quat new_thigh_q = q_norm(q_mul(q_thigh_delta, q_from_mat4(pose->bone_model[thigh_bi])));
+    set_bone_obj_rot(skel, pose, thigh_bi, new_thigh_q);
+    pose_compute_matrices(skel, pose);
+
+    Vec3 B_cur = bone_pos_m(pose, knee_bi);
+    Vec3 C_cur = bone_pos_m(pose, foot_bi);
+    Vec3 s_old = v3_norm(v3_sub(C_cur, B_cur));
+    Vec3 s_new = v3_norm(v3_sub(T_clamped, B_cur));
+    Quat q_knee_delta = q_from_to(s_old, s_new);
+    Quat new_knee_q = q_norm(q_mul(q_knee_delta, q_from_mat4(pose->bone_model[knee_bi])));
+    set_bone_obj_rot(skel, pose, knee_bi, new_knee_q);
+    pose_compute_matrices(skel, pose);
+}
+
+void pose_solve_aaa_ground_ik(const Skeleton *skel, BonePose *pose, Mat4 obj_world,
+                              float mesh_floor_y, float dt,
+                              RigGroundSampleFn sample_fn, const void *ground_ctx) {
+    if (!skel || !pose || !sample_fn) return;
+    Mat4 inv_w;
+    if (!m4_inverse(obj_world, &inv_w)) return;
+
+    static const char *const HIPS_NAMES[]    = {"Hips", "Pelvis", "Hip", "Root"};
+    static const char *const L_THIGH_NAMES[] = {"LeftUpLeg", "L_Thigh", "LeftThigh", "L_UpLeg", "thigh_l"};
+    static const char *const L_KNEE_NAMES[]  = {"LeftLeg", "L_Shin", "LeftShin", "L_Knee", "calf_l"};
+    static const char *const L_FOOT_NAMES[]  = {"LeftFoot", "L_Foot", "LeftAnkle", "foot_l"};
+    static const char *const L_TOE_NAMES[]   = {"LeftToeBase", "LeftToe_End", "L_Toe", "ball_l"};
+    static const char *const R_THIGH_NAMES[] = {"RightUpLeg", "R_Thigh", "RightThigh", "R_UpLeg", "thigh_r"};
+    static const char *const R_KNEE_NAMES[]  = {"RightLeg", "R_Shin", "RightShin", "R_Knee", "calf_r"};
+    static const char *const R_FOOT_NAMES[]  = {"RightFoot", "R_Foot", "RightAnkle", "foot_r"};
+    static const char *const R_TOE_NAMES[]   = {"RightToeBase", "RightToe_End", "R_Toe", "ball_r"};
+
+    int hips_bi = find_bone_aliases(skel, HIPS_NAMES, 4);
+    typedef struct { int thigh, knee, foot, toe; } LegIdx;
+    LegIdx legs[2] = {
+        { find_bone_aliases(skel, L_THIGH_NAMES, 5), find_bone_aliases(skel, L_KNEE_NAMES, 5),
+          find_bone_aliases(skel, L_FOOT_NAMES, 4),  find_bone_aliases(skel, L_TOE_NAMES, 4) },
+        { find_bone_aliases(skel, R_THIGH_NAMES, 5), find_bone_aliases(skel, R_KNEE_NAMES, 5),
+          find_bone_aliases(skel, R_FOOT_NAMES, 4),  find_bone_aliases(skel, R_TOE_NAMES, 4) }
+    };
+    if (legs[0].thigh < 0 || legs[0].knee < 0 || legs[0].foot < 0 ||
+        legs[1].thigh < 0 || legs[1].knee < 0 || legs[1].foot < 0) {
+        return;
+    }
+
+    pose_compute_matrices(skel, pose);
+    Vec3 rest_pos[MAX_BONES];
+    compute_rest_bone_positions(skel, rest_pos);
+
+    float scale_y = v3_len(v3(obj_world.m[4], obj_world.m[5], obj_world.m[6]));
+    if (scale_y < 1e-4f) scale_y = 1.0f;
+    Quat obj_rot_q = q_from_mat4(obj_world);
+    Quat inv_obj_rot_q = q_conj(obj_rot_q);
+
+    float leg_len_obj = v3_len(v3_sub(rest_pos[legs[0].knee], rest_pos[legs[0].thigh])) +
+                        v3_len(v3_sub(rest_pos[legs[0].foot], rest_pos[legs[0].knee]));
+    if (leg_len_obj < 0.05f) leg_len_obj = 0.85f;
+    float leg_len_w = leg_len_obj * scale_y;
+
+    bool leg_active[2];
+    Vec3 anim_foot_obj[2], anim_foot_w[2];
+    Quat orig_foot_obj_q[2];
+    Vec3 desired_foot_w[2];
+    float contact_w[2];
+    float needed_dy[2];
+    Vec3 slope_n[2];
+    bool any_active = false;
+
+    bool temporal_ok = pose->ik_state_valid && dt > 1e-5f && dt <= 0.25f;
+
+    for (int s = 0; s < 2; s++) {
+        leg_active[s] = (pose->ik_target_obj[legs[s].thigh] < 0 &&
+                         pose->ik_target_obj[legs[s].knee] < 0 &&
+                         pose->ik_target_obj[legs[s].foot] < 0 &&
+                         (legs[s].toe < 0 || pose->ik_target_obj[legs[s].toe] < 0));
+        if (!leg_active[s]) {
+            contact_w[s] = 0.0f;
+            needed_dy[s] = 0.0f;
+            slope_n[s] = v3(0, 1, 0);
+            continue;
+        }
+        any_active = true;
+
+        anim_foot_obj[s] = bone_pos_m(pose, legs[s].foot);
+        orig_foot_obj_q[s] = q_from_mat4(pose->bone_model[legs[s].foot]);
+        anim_foot_w[s] = m4_mul_point(obj_world, anim_foot_obj[s]);
+
+        float rest_sole_obj = rest_pos[legs[s].foot].y - mesh_floor_y;
+        if (rest_sole_obj < 0.02f) rest_sole_obj = 0.05f;
+        float world_sole_h = rest_sole_obj * scale_y;
+
+        float anim_clear_w = (anim_foot_obj[s].y - mesh_floor_y - rest_sole_obj) * scale_y;
+        float pos_clear_w = fmaxf(0.0f, anim_clear_w);
+
+        /* Sample terrain under ankle and blend toe normal for smooth slope transitions */
+        RigGroundSample gs = sample_fn(ground_ctx, anim_foot_w[s].x, anim_foot_w[s].z);
+        Vec3 n_w = clamp_slope_normal(gs.normal, 38.0f);
+        float ground_y = gs.y;
+        if (legs[s].toe >= 0) {
+            Vec3 toe_w = m4_mul_point(obj_world, bone_pos_m(pose, legs[s].toe));
+            RigGroundSample gs_t = sample_fn(ground_ctx, toe_w.x, toe_w.z);
+            Vec3 n_t = clamp_slope_normal(gs_t.normal, 38.0f);
+            n_w = v3_norm(v3_add(v3_scale(n_w, 0.65f), v3_scale(n_t, 0.35f)));
+            /* Prevent toe tip from clipping into uphill bumps */
+            float toe_clear = world_sole_h * 0.35f;
+            float toe_min_ankle_y = gs_t.y - toe_clear + world_sole_h;
+            if (gs_t.y > gs.y && toe_min_ankle_y > ground_y + world_sole_h) {
+                ground_y = 0.5f * (ground_y + gs_t.y);
+            }
+        }
+        slope_n[s] = n_w;
+
+        /* Contact weight: 1.0 when planted on ground, fading smoothly by 0.18m lift */
+        float cw = 1.0f - (pos_clear_w - 0.02f) / fmaxf(0.14f, 0.18f * leg_len_w);
+        if (cw > 1.0f) cw = 1.0f;
+        if (cw < 0.0f) cw = 0.0f;
+        contact_w[s] = cw;
+
+        /* Foot-plant XZ locking eliminates mocap foot-sliding on stance frames */
+        Vec3 target_xz = anim_foot_w[s];
+        if (temporal_ok) {
+            float dx = anim_foot_w[s].x - pose->ik_prev_anim_foot[s].x;
+            float dz = anim_foot_w[s].z - pose->ik_prev_anim_foot[s].z;
+            float vel_xz = sqrtf(dx * dx + dz * dz) / dt;
+            float old_lw = pose->ik_lock_weight[s];
+            if (cw > 0.50f && vel_xz < 0.38f * scale_y) {
+                if (old_lw < 0.25f) {
+                    pose->ik_lock_pos[s] = anim_foot_w[s];
+                }
+                float a_lock = 1.0f - expf(-dt * 18.0f);
+                pose->ik_lock_weight[s] = old_lw + (cw - old_lw) * a_lock;
+            } else {
+                pose->ik_lock_weight[s] = old_lw * expf(-dt * 16.0f);
+                pose->ik_lock_pos[s] = v3_lerp(pose->ik_lock_pos[s], anim_foot_w[s], 0.35f);
+            }
+            /* Release leash smoothly if root locomotion walks past threshold */
+            float ldx = anim_foot_w[s].x - pose->ik_lock_pos[s].x;
+            float ldz = anim_foot_w[s].z - pose->ik_lock_pos[s].z;
+            if (sqrtf(ldx * ldx + ldz * ldz) > 0.20f * leg_len_w) {
+                pose->ik_lock_pos[s] = anim_foot_w[s];
+                pose->ik_lock_weight[s] *= 0.25f;
+            }
+            float lw = pose->ik_lock_weight[s] * 0.85f;
+            target_xz.x = anim_foot_w[s].x + (pose->ik_lock_pos[s].x - anim_foot_w[s].x) * lw;
+            target_xz.z = anim_foot_w[s].z + (pose->ik_lock_pos[s].z - anim_foot_w[s].z) * lw;
+        } else {
+            pose->ik_lock_pos[s] = anim_foot_w[s];
+            pose->ik_lock_weight[s] = cw;
+        }
+        pose->ik_prev_anim_foot[s] = anim_foot_w[s];
+
+        /* Re-sample ground directly at locked XZ with normal sole offset */
+        RigGroundSample gs_locked = sample_fn(ground_ctx, target_xz.x, target_xz.z);
+        float slope_y = (fabsf(gs_locked.y - gs.y) < 0.25f * leg_len_w) ? gs_locked.y : ground_y;
+        float raw_y = slope_y + n_w.y * world_sole_h + pos_clear_w;
+        float min_floor_y = slope_y + n_w.y * world_sole_h;
+        if (raw_y < min_floor_y) raw_y = min_floor_y;
+
+        if (temporal_ok) {
+            float af = 1.0f - expf(-dt * 24.0f);
+            pose->ik_smooth_foot_y[s] += (raw_y - pose->ik_smooth_foot_y[s]) * af;
+        } else {
+            pose->ik_smooth_foot_y[s] = raw_y;
+        }
+        if (pose->ik_smooth_foot_y[s] < min_floor_y) {
+            pose->ik_smooth_foot_y[s] = min_floor_y;
+        }
+
+        desired_foot_w[s] = v3(target_xz.x + n_w.x * (world_sole_h * cw),
+                               pose->ik_smooth_foot_y[s],
+                               target_xz.z + n_w.z * (world_sole_h * cw));
+        needed_dy[s] = desired_foot_w[s].y - anim_foot_w[s].y;
+    }
+
+    if (!any_active) return;
+
+    /* Pelvis height compensation so lower-terrain leg reaches without stretching */
+    float target_pelvis_dy = 0.0f;
+    bool have_p = false;
+    for (int s = 0; s < 2; s++) {
+        if (!leg_active[s] || contact_w[s] <= 0.05f) continue;
+        if (!have_p || needed_dy[s] < target_pelvis_dy) {
+            target_pelvis_dy = needed_dy[s];
+            have_p = true;
+        }
+    }
+    if (!have_p) {
+        for (int s = 0; s < 2; s++) {
+            if (!leg_active[s]) continue;
+            if (!have_p || needed_dy[s] < target_pelvis_dy) {
+                target_pelvis_dy = needed_dy[s];
+                have_p = true;
+            }
+        }
+    }
+    float max_p = 0.65f * leg_len_w;
+    if (target_pelvis_dy < -max_p) target_pelvis_dy = -max_p;
+    if (target_pelvis_dy >  max_p) target_pelvis_dy =  max_p;
+
+    if (temporal_ok) {
+        float ap = 1.0f - expf(-dt * 14.0f);
+        pose->ik_smooth_pelvis += (target_pelvis_dy - pose->ik_smooth_pelvis) * ap;
+    } else {
+        pose->ik_smooth_pelvis = target_pelvis_dy;
+    }
+    pose->ik_state_valid = true;
+
+    if (hips_bi >= 0 && pose->ik_target_obj[hips_bi] < 0 && fabsf(pose->ik_smooth_pelvis) > 1e-5f) {
+        Vec3 h_w = m4_mul_point(obj_world, bone_pos_m(pose, hips_bi));
+        h_w.y += pose->ik_smooth_pelvis;
+        Vec3 h_obj_tgt = m4_mul_point(inv_w, h_w);
+        Vec3 h_obj_cur = bone_pos_m(pose, hips_bi);
+        Vec3 delta_obj = v3_sub(h_obj_tgt, h_obj_cur);
+
+        int hp = skel->bones[hips_bi].parent;
+        if (hp >= 0 && hp < skel->count) {
+            Mat4 inv_hp;
+            if (m4_inverse(pose->bone_model[hp], &inv_hp)) {
+                delta_obj = m4_mul_dir(inv_hp, delta_obj);
+            }
+        }
+        pose->local_pos_delta[hips_bi] = v3_add(pose->local_pos_delta[hips_bi], delta_obj);
+        pose_compute_matrices(skel, pose);
+    }
+
+    /* Pelvis forward axis in object space for straight-leg pole fallback */
+    Vec3 l_hip_p = bone_pos_m(pose, legs[0].thigh);
+    Vec3 r_hip_p = bone_pos_m(pose, legs[1].thigh);
+    Vec3 fwd_hips = v3_cross(v3_sub(l_hip_p, r_hip_p), v3(0.0f, 1.0f, 0.0f));
+    if (v3_len(fwd_hips) < 1e-4f) fwd_hips = v3(0.0f, 0.0f, 1.0f);
+    fwd_hips = v3_norm(fwd_hips);
+
+    for (int s = 0; s < 2; s++) {
+        if (!leg_active[s]) continue;
+
+        Vec3 target_obj = m4_mul_point(inv_w, desired_foot_w[s]);
+        Vec3 knee_fwd = fwd_hips;
+        if (legs[s].toe >= 0) {
+            Vec3 tf = v3_sub(bone_pos_m(pose, legs[s].toe), bone_pos_m(pose, legs[s].foot));
+            tf.y = 0.0f;
+            if (v3_len(tf) > 0.02f) knee_fwd = v3_norm(tf);
+        }
+
+        solve_two_bone_leg_ik(skel, pose, legs[s].thigh, legs[s].knee, legs[s].foot,
+                              target_obj, knee_fwd);
+
+        /* Align ankle pitch/roll to terrain normal weighted by ground contact */
+        Vec3 target_n_w = v3_norm(v3_lerp(v3(0.0f, 1.0f, 0.0f), slope_n[s], contact_w[s]));
+        Quat q_tilt_w = q_from_to(v3(0.0f, 1.0f, 0.0f), target_n_w);
+        Quat q_tilt_obj = q_norm(q_mul(inv_obj_rot_q, q_mul(q_tilt_w, obj_rot_q)));
+        Quat target_foot_obj_q = q_norm(q_mul(q_tilt_obj, orig_foot_obj_q[s]));
+        set_bone_obj_rot(skel, pose, legs[s].foot, target_foot_obj_q);
+        pose_compute_matrices(skel, pose);
+    }
+
     pose->dirty = true;
 }
 

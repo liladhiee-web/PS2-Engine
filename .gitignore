@@ -2,3 +2,6 @@
 *.o
 *.obj
 *.ps2scene
+gvhmr_config.ini
+anims/
+prompt2rig/

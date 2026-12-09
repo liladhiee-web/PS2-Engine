@@ -32,7 +32,7 @@ typedef struct {
     float cr, cg, cb;
 } GrassClump;
 
-typedef struct {
+typedef struct Terrain {
     float heights[TERRAIN_GRID_N * TERRAIN_GRID_N];
     Vec3  normals[TERRAIN_GRID_N * TERRAIN_GRID_N];
     uint8_t grass_density[TERRAIN_GRID_N * TERRAIN_GRID_N]; /* 0..4 clumps/cell */
@@ -92,6 +92,7 @@ void terrain_free(Terrain *t);
 
 const char *terrain_brush_name(TerrainBrushMode mode);
 float terrain_sample_height(const Terrain *t, float x, float z);
+Vec3  terrain_sample_normal(const Terrain *t, float x, float z);
 bool  terrain_raycast(const Terrain *t, Ray r, float max_dist, Vec3 *out_hit);
 void  terrain_sculpt(Terrain *t, Vec3 world_pos, float dt, bool shift_invert);
 void  terrain_reset(Terrain *t);

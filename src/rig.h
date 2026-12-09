@@ -41,7 +41,22 @@ typedef struct {
     unsigned int skin_vbo;
     float *skin_buf;
     int skin_vert_count;
+
+    /* AAA Ground Foot IK temporal state */
+    float ik_smooth_pelvis;
+    float ik_smooth_foot_y[2];
+    Vec3  ik_lock_pos[2];
+    Vec3  ik_prev_anim_foot[2];
+    float ik_lock_weight[2];
+    bool  ik_state_valid;
 } BonePose;
+
+typedef struct {
+    float y;
+    Vec3  normal;
+} RigGroundSample;
+
+typedef RigGroundSample (*RigGroundSampleFn)(const void *ctx, float world_x, float world_z);
 
 Quat q_ident(void);
 Quat q_norm(Quat q);
@@ -63,6 +78,11 @@ void      pose_compute_matrices(const Skeleton *skel, BonePose *pose);
 /* 3D CCD Inverse Kinematics solver */
 void pose_solve_ik(const Skeleton *skel, BonePose *pose, Mat4 obj_world,
                    int eff_bone, Vec3 target_world, int chain_len);
+
+/* AAA Runtime Ground Foot IK: pelvis drop, foot lock, 2-bone analytical leg IK, slope alignment */
+void pose_solve_aaa_ground_ik(const Skeleton *skel, BonePose *pose, Mat4 obj_world,
+                              float mesh_floor_y, float dt,
+                              RigGroundSampleFn sample_fn, const void *ground_ctx);
 
 /* Linear blend skinning into per-instance VBO/buffer */
 struct Mesh;
