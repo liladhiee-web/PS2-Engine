@@ -805,7 +805,87 @@ static void extract_stem_name(const char *path, char *out, int cap) {
     if (!out[0]) snprintf(out, (size_t)cap, "Model");
 }
 
+static void compute_skel_bind_world(const Skeleton *sk, Mat4 bw[MAX_BONES]) {
+    bool done[MAX_BONES] = {false};
+    for (int i = 0; i < sk->count; i++) bw[i] = m4_identity();
+    for (int pass = 0; pass < sk->count; pass++) {
+        bool progress = false;
+        for (int i = 0; i < sk->count; i++) {
+            if (done[i]) continue;
+            int p = sk->bones[i].parent;
+            if (p >= 0 && p < sk->count && !done[p]) continue;
+            Mat4 loc = m4_mul(m4_translate(sk->bones[i].rest_pos),
+                              m4_mul(q_to_mat4(sk->bones[i].rest_rot),
+                                     m4_scale(sk->bones[i].rest_scale)));
+            bw[i] = (p >= 0 && p < sk->count) ? m4_mul(bw[p], loc) : loc;
+            done[i] = true;
+            progress = true;
+        }
+        if (!progress) break;
+    }
+}
+
+static void bake_bind_pose_to_mesh(Mesh *m) {
+    if (!m || !m->skel || m->skel->count <= 0 || !m->skin_verts || m->tri_count <= 0) return;
+    Skeleton *sk = m->skel;
+
+    Mat4 bw[MAX_BONES];
+    compute_skel_bind_world(sk, bw);
+
+    Mat4 skin_bind[MAX_BONES];
+    Mat4 norm_bind[MAX_BONES];
+    bool needs_bake = false;
+    Mat4 ident = m4_identity();
+
+    for (int i = 0; i < sk->count; i++) {
+        skin_bind[i] = m4_mul(bw[i], sk->bones[i].inv_bind);
+        for (int k = 0; k < 16; k++) {
+            if (fabsf(skin_bind[i].m[k] - ident.m[k]) > 1e-4f) {
+                needs_bake = true;
+                break;
+            }
+        }
+        Mat4 inv_sb;
+        if (m4_inverse(skin_bind[i], &inv_sb)) {
+            norm_bind[i] = m4_identity();
+            for (int r = 0; r < 3; r++) {
+                for (int c = 0; c < 3; c++) {
+                    norm_bind[i].m[c * 4 + r] = inv_sb.m[r * 4 + c];
+                }
+            }
+        } else {
+            norm_bind[i] = skin_bind[i];
+        }
+    }
+
+    if (!needs_bake) return;
+
+    for (int t = 0; t < m->tri_count; t++) {
+        for (int k = 0; k < 3; k++) {
+            const SkinVert *sv = &m->skin_verts[t * 3 + k];
+            Vec3 p_in = m->tris[t].v[k];
+            Vec3 n_in = m->tris[t].n[k];
+            Vec3 p_out = v3(0, 0, 0);
+            Vec3 n_out = v3(0, 0, 0);
+            float wsum = 0.0f;
+            for (int q = 0; q < 4; q++) {
+                float w = sv->w[q];
+                int ji = (int)sv->j[q];
+                if (w <= 1e-5f || ji < 0 || ji >= sk->count) continue;
+                p_out = v3_add(p_out, v3_scale(m4_mul_point(skin_bind[ji], p_in), w));
+                n_out = v3_add(n_out, v3_scale(m4_mul_dir(norm_bind[ji], n_in), w));
+                wsum += w;
+            }
+            if (wsum > 1e-4f) {
+                m->tris[t].v[k] = v3_scale(p_out, 1.0f / wsum);
+                if (v3_len(n_out) > 1e-5f) m->tris[t].n[k] = v3_norm(n_out);
+            }
+        }
+    }
+}
+
 static void normalize_imported_mesh(Mesh *m) {
+    bake_bind_pose_to_mesh(m);
     mesh_compute_bounds(m);
     if (m->tri_count == 0) return;
 
@@ -838,19 +918,9 @@ static void normalize_imported_mesh(Mesh *m) {
         }
         /* Recompute normalized inverse bind matrices from rest hierarchy */
         Mat4 bw[MAX_BONES];
-        bool done[MAX_BONES] = {false};
-        for (int pass = 0; pass < sk->count; pass++) {
-            for (int i = 0; i < sk->count; i++) {
-                if (done[i]) continue;
-                int p = sk->bones[i].parent;
-                if (p >= 0 && p < sk->count && !done[p]) continue;
-                Mat4 loc = m4_mul(m4_translate(sk->bones[i].rest_pos),
-                                  m4_mul(q_to_mat4(sk->bones[i].rest_rot),
-                                         m4_scale(sk->bones[i].rest_scale)));
-                bw[i] = (p >= 0 && p < sk->count) ? m4_mul(bw[p], loc) : loc;
-                m4_inverse(bw[i], &sk->bones[i].inv_bind);
-                done[i] = true;
-            }
+        compute_skel_bind_world(sk, bw);
+        for (int i = 0; i < sk->count; i++) {
+            m4_inverse(bw[i], &sk->bones[i].inv_bind);
         }
     }
     mesh_compute_bounds(m);

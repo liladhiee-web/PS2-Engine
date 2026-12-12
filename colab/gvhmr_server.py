@@ -694,6 +694,7 @@ def _run_tunnel_attempt(cmd: list[str], url_regex: str, name: str, timeout_s: fl
     got_evt = threading.Event()
     fail_evt = threading.Event()
     url_pat = re.compile(url_regex)
+    ansi_pat = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
@@ -705,12 +706,16 @@ def _run_tunnel_attempt(cmd: list[str], url_regex: str, name: str, timeout_s: fl
 
     def reader():
         for line in proc.stdout:
-            s = line.strip()
-            m = url_pat.search(line)
+            clean = ansi_pat.sub("", line)
+            s = clean.strip()
+            m = url_pat.search(clean)
             if m:
-                u = m.group(0)
+                u = m.group(0).rstrip("/")
                 if u.startswith("http://"):
                     u = "https://" + u[len("http://"):]
+                low = u.lower()
+                if "dashboard." in low or "app.pinggy" in low or low in ("https://pinggy.io", "https://free.pinggy.io", "https://localhost.run", "https://admin.localhost.run"):
+                    continue
                 if state["api_url"] != u:
                     state["api_url"] = u
                     log("==================================================")
@@ -718,14 +723,14 @@ def _run_tunnel_attempt(cmd: list[str], url_regex: str, name: str, timeout_s: fl
                     log("==================================================")
                     publish_firebase_state()
                 got_evt.set()
-            elif "429" in line or "Tunnelstore request failed" in line:
+            elif "429" in clean or "Tunnelstore request failed" in clean:
                 log(f"[{name}] {s}")
                 fail_evt.set()
-            elif "Registered tunnel connection" in line:
+            elif "Registered tunnel connection" in clean:
                 log(f"[{name}] {s}")
                 if state["api_url"]:
                     publish_firebase_state()
-            elif "ERR" in line or "Permission denied" in line or "failed" in line.lower():
+            elif "ERR" in clean or "Permission denied" in clean or "failed" in clean.lower():
                 log(f"[{name}] {s}")
 
     threading.Thread(target=reader, daemon=True).start()
@@ -769,7 +774,7 @@ def tunnel_supervisor(port: int, stop_evt: threading.Event, proc_holder: dict) -
                     "-R", f"0:127.0.0.1:{port}",
                     "free.pinggy.io",
                 ],
-                r"https://[a-zA-Z0-9.-]+\.pinggy\.(?:io|link)",
+                r"https?://[a-zA-Z0-9-]+\.[a-zA-Z0-9.-]*pinggy\.(?:link|io)",
                 "PINGGY",
                 timeout_s=15.0,
             )

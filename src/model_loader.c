@@ -1443,7 +1443,11 @@ typedef struct {
     Vec3 lcl_pos;
     Vec3 lcl_rot;
     Vec3 pre_rot;
+    Vec3 post_rot;
     Vec3 lcl_scale;
+    Vec3 geom_pos;
+    Vec3 geom_rot;
+    Vec3 geom_scale;
     int bone_idx;
 } FbxModelRec;
 
@@ -1453,6 +1457,8 @@ typedef struct {
     uint32_t idx_cnt;
     double *weights;
     uint32_t w_cnt;
+    Mat4 transform;
+    bool has_trans;
     Mat4 transform_link;
     bool has_tlink;
     int64_t bone_model_id;
@@ -1726,6 +1732,7 @@ static void fbx_parse_children(const uint8_t *buf, size_t fsize, size_t start, s
                 memset(mr, 0, sizeof(*mr));
                 mr->id = mid;
                 mr->lcl_scale = v3(1, 1, 1);
+                mr->geom_scale = v3(1, 1, 1);
                 mr->bone_idx = -1;
                 mr->is_bone = (strcmp(mtype, "LimbNode") == 0 || strcmp(mtype, "Null") == 0 || strcmp(mtype, "Root") == 0);
                 const char *short_n = mname;
@@ -1753,7 +1760,11 @@ static void fbx_parse_children(const uint8_t *buf, size_t fsize, size_t start, s
                     if (strcmp(pname, "Lcl Translation") == 0) mr->lcl_pos = v3((float)dx, (float)dy, (float)dz);
                     else if (strcmp(pname, "Lcl Rotation") == 0) mr->lcl_rot = v3((float)dx, (float)dy, (float)dz);
                     else if (strcmp(pname, "PreRotation") == 0) mr->pre_rot = v3((float)dx, (float)dy, (float)dz);
+                    else if (strcmp(pname, "PostRotation") == 0) mr->post_rot = v3((float)dx, (float)dy, (float)dz);
                     else if (strcmp(pname, "Lcl Scaling") == 0) mr->lcl_scale = v3((float)dx, (float)dy, (float)dz);
+                    else if (strcmp(pname, "GeometricTranslation") == 0) mr->geom_pos = v3((float)dx, (float)dy, (float)dz);
+                    else if (strcmp(pname, "GeometricRotation") == 0) mr->geom_rot = v3((float)dx, (float)dy, (float)dz);
+                    else if (strcmp(pname, "GeometricScaling") == 0) mr->geom_scale = v3((float)dx, (float)dy, (float)dz);
                 } else if (ctx->active_cnode >= 0 && fbx_read_f64_prop(&p, pend, &dx)) {
                     FbxAnimCurveNodeRec *cn = &ctx->cnodes[ctx->active_cnode];
                     if (strcmp(pname, "d|X") == 0) cn->def_val[0] = dx;
@@ -1857,6 +1868,7 @@ static void fbx_parse_children(const uint8_t *buf, size_t fsize, size_t start, s
                 int cidx = ctx->cluster_cnt++;
                 memset(&ctx->clusters[cidx], 0, sizeof(FbxClusterRec));
                 ctx->clusters[cidx].id = did;
+                ctx->clusters[cidx].transform = m4_identity();
                 ctx->clusters[cidx].transform_link = m4_identity();
                 fbx_parse_children(buf, fsize, children_start, (size_t)end_off, version,
                                    NULL, filepath, false, 0, -1, -1, cidx, ctx, m, tri_cap, depth + 1);
@@ -1873,12 +1885,18 @@ static void fbx_parse_children(const uint8_t *buf, size_t fsize, size_t start, s
                 fbx_read_array_f64(&p, pend, t, &ctx->clusters[cur_cluster_idx].weights,
                                    &ctx->clusters[cur_cluster_idx].w_cnt);
             }
-        } else if (cur_cluster_idx >= 0 && strcmp(name, "TransformLink") == 0 && num_props >= 1 && p < pend) {
+        } else if (cur_cluster_idx >= 0 &&
+                   (strcmp(name, "Transform") == 0 || strcmp(name, "TransformLink") == 0) &&
+                   num_props >= 1 && p < pend) {
             char t = (char)(*p++);
             double *mvals = NULL; uint32_t mcnt = 0;
             if ((t == 'd' || t == 'f') && fbx_read_array_f64(&p, pend, t, &mvals, &mcnt) && mcnt >= 16) {
-                for (int k = 0; k < 16; k++) ctx->clusters[cur_cluster_idx].transform_link.m[k] = (float)mvals[k];
-                ctx->clusters[cur_cluster_idx].has_tlink = true;
+                bool is_link = (name[9] == 'L');
+                Mat4 *dst_m = is_link ? &ctx->clusters[cur_cluster_idx].transform_link
+                                      : &ctx->clusters[cur_cluster_idx].transform;
+                for (int k = 0; k < 16; k++) dst_m->m[k] = (float)mvals[k];
+                if (is_link) ctx->clusters[cur_cluster_idx].has_tlink = true;
+                else         ctx->clusters[cur_cluster_idx].has_trans = true;
             }
             free(mvals);
         } else if (strcmp(name, "Video") == 0 && m) {
@@ -1951,6 +1969,53 @@ static void fbx_parse_children(const uint8_t *buf, size_t fsize, size_t start, s
     }
 }
 
+static Quat fbx_model_rot_quat(const FbxModelRec *mr) {
+    Quat qpre  = q_from_euler_deg(mr->pre_rot);
+    Quat qlcl  = q_from_euler_deg(mr->lcl_rot);
+    Quat qpost = q_from_euler_deg(mr->post_rot);
+    return q_norm(q_mul(qpre, q_mul(qlcl, q_conj(qpost))));
+}
+
+static Mat4 fbx_model_world_mat(const FbxSceneCtx *ctx, int64_t model_id, bool include_geom) {
+    Mat4 chain[16];
+    int depth = 0;
+    int64_t cur = model_id;
+    while (cur != 0 && depth < 16) {
+        int m_idx = -1;
+        for (int i = 0; i < ctx->model_cnt; i++) {
+            if (ctx->models[i].id == cur) { m_idx = i; break; }
+        }
+        if (m_idx < 0) break;
+        const FbxModelRec *mr = &ctx->models[m_idx];
+        Mat4 loc = m4_mul(m4_translate(mr->lcl_pos),
+                          m4_mul(q_to_mat4(fbx_model_rot_quat(mr)), m4_scale(mr->lcl_scale)));
+        if (depth == 0 && include_geom) {
+            Mat4 g = m4_mul(m4_translate(mr->geom_pos),
+                            m4_mul(q_to_mat4(q_from_euler_deg(mr->geom_rot)), m4_scale(mr->geom_scale)));
+            loc = m4_mul(loc, g);
+        }
+        chain[depth++] = loc;
+        int64_t par = 0;
+        for (int c = 0; c < ctx->conn_cnt; c++) {
+            if (ctx->conns[c].src_id == cur) {
+                for (int j = 0; j < ctx->model_cnt; j++) {
+                    if (ctx->models[j].id == ctx->conns[c].dst_id) {
+                        par = ctx->conns[c].dst_id;
+                        break;
+                    }
+                }
+                if (par != 0) break;
+            }
+        }
+        cur = par;
+    }
+    Mat4 w = m4_identity();
+    for (int d = depth - 1; d >= 0; d--) {
+        w = m4_mul(w, chain[d]);
+    }
+    return w;
+}
+
 static void fbx_build_skeleton(FbxSceneCtx *ctx, Mesh *m) {
     if (ctx->cluster_cnt == 0 || m->tri_count == 0) return;
 
@@ -2001,9 +2066,7 @@ static void fbx_build_skeleton(FbxSceneCtx *ctx, Mesh *m) {
         snprintf(b->name, sizeof(b->name), "%s", ctx->models[md].name);
         b->parent = -1;
         b->rest_pos = ctx->models[md].lcl_pos;
-        Quat qpre = q_from_euler_deg(ctx->models[md].pre_rot);
-        Quat qlcl = q_from_euler_deg(ctx->models[md].lcl_rot);
-        b->rest_rot = q_norm(q_mul(qpre, qlcl));
+        b->rest_rot = fbx_model_rot_quat(&ctx->models[md]);
         b->rest_scale = ctx->models[md].lcl_scale;
         b->inv_bind = m4_identity();
     }
@@ -2038,14 +2101,67 @@ static void fbx_build_skeleton(FbxSceneCtx *ctx, Mesh *m) {
             done[i] = true;
         }
     }
+    /* Detect whether Cluster.Transform stores Mesh_World (Autodesk SDK) or inv_bind (Tripo/Assimp) */
+    bool transform_is_inv_bind = false;
+    {
+        int first_cl = -1;
+        float t_var = 0.0f, tlt_var = 0.0f;
+        Mat4 ref_t = m4_identity(), ref_tlt = m4_identity();
+        int cmp_cnt = 0;
+        for (int cl = 0; cl < ctx->cluster_cnt; cl++) {
+            if (!ctx->clusters[cl].has_trans || !ctx->clusters[cl].has_tlink) continue;
+            Mat4 tlt = m4_mul(ctx->clusters[cl].transform_link, ctx->clusters[cl].transform);
+            if (first_cl < 0) {
+                first_cl = cl;
+                ref_t = ctx->clusters[cl].transform;
+                ref_tlt = tlt;
+            } else if (ctx->clusters[cl].skin_id == ctx->clusters[first_cl].skin_id) {
+                for (int k = 0; k < 16; k++) {
+                    float dt = fabsf(ctx->clusters[cl].transform.m[k] - ref_t.m[k]);
+                    float dp = fabsf(tlt.m[k] - ref_tlt.m[k]);
+                    if (dt > t_var) t_var = dt;
+                    if (dp > tlt_var) tlt_var = dp;
+                }
+                cmp_cnt++;
+            }
+        }
+        if (cmp_cnt > 0 && t_var > 1e-2f && tlt_var < t_var * 0.1f) {
+            transform_is_inv_bind = true;
+        }
+    }
+
     for (int cl = 0; cl < ctx->cluster_cnt; cl++) {
-        if (!ctx->clusters[cl].has_tlink) continue;
+        if (!ctx->clusters[cl].has_tlink && !ctx->clusters[cl].has_trans) continue;
+        int bi = -1;
         for (int md = 0; md < ctx->model_cnt; md++) {
             if (ctx->models[md].id == ctx->clusters[cl].bone_model_id && ctx->models[md].bone_idx >= 0) {
-                m4_inverse(ctx->clusters[cl].transform_link, &skel->bones[ctx->models[md].bone_idx].inv_bind);
+                bi = ctx->models[md].bone_idx;
                 break;
             }
         }
+        if (bi < 0) continue;
+
+        if (transform_is_inv_bind && ctx->clusters[cl].has_trans) {
+            skel->bones[bi].inv_bind = ctx->clusters[cl].transform;
+            continue;
+        }
+
+        Mat4 inv_tlink = skel->bones[bi].inv_bind;
+        if (ctx->clusters[cl].has_tlink) {
+            m4_inverse(ctx->clusters[cl].transform_link, &inv_tlink);
+        }
+        Mat4 trans = ctx->clusters[cl].transform;
+        if (!ctx->clusters[cl].has_trans) {
+            int64_t gid = 0, mid = 0;
+            for (int sk = 0; sk < ctx->skin_cnt; sk++) {
+                if (ctx->skins[sk].id == ctx->clusters[cl].skin_id) { gid = ctx->skins[sk].geom_id; break; }
+            }
+            for (int c = 0; c < ctx->conn_cnt && gid != 0; c++) {
+                if (ctx->conns[c].src_id == gid) { mid = ctx->conns[c].dst_id; break; }
+            }
+            if (mid != 0) trans = fbx_model_world_mat(ctx, mid, true);
+        }
+        skel->bones[bi].inv_bind = m4_mul(inv_tlink, trans);
     }
 
     int total_v = m->tri_count * 3;
@@ -2405,6 +2521,38 @@ static bool load_fbx_binary(const uint8_t *buf, size_t fsize, const char *filepa
     }
 
     if (m->tex_id == 0 && any_tex != 0) m->tex_id = any_tex;
+    /* Apply node transforms to static (unskinned) FBX geometries */
+    if (!m->skel && ctx->geom_cnt > 0) {
+        Mat4 id = m4_identity();
+        for (int g = 0; g < ctx->geom_cnt; g++) {
+            int64_t mid = 0;
+            for (int c = 0; c < ctx->conn_cnt; c++) {
+                if (ctx->conns[c].src_id == ctx->geoms[g].id) { mid = ctx->conns[c].dst_id; break; }
+            }
+            if (mid == 0) continue;
+            Mat4 wm = fbx_model_world_mat(ctx, mid, true);
+            bool is_id = true;
+            for (int k = 0; k < 16; k++) {
+                if (fabsf(wm.m[k] - id.m[k]) > 1e-4f) { is_id = false; break; }
+            }
+            if (is_id) continue;
+            Mat4 nm = wm, inv_wm;
+            if (m4_inverse(wm, &inv_wm)) {
+                for (int r = 0; r < 3; r++)
+                    for (int c = 0; c < 3; c++)
+                        nm.m[c * 4 + r] = inv_wm.m[r * 4 + c];
+            }
+            int ts = ctx->geoms[g].tri_start;
+            int te = ts + ctx->geoms[g].tri_count;
+            for (int t = ts; t < te && t < m->tri_count; t++) {
+                for (int k = 0; k < 3; k++) {
+                    m->tris[t].v[k] = m4_mul_point(wm, m->tris[t].v[k]);
+                    m->tris[t].n[k] = v3_norm(m4_mul_dir(nm, m->tris[t].n[k]));
+                }
+            }
+        }
+    }
+
     fbx_ctx_free_allocs(ctx);
     return m->tri_count > 0;
 }
