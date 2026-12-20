@@ -28,6 +28,9 @@ typedef struct {
     int  selected_bone;
     int  hover_bone;
     int  ik_chain_len;
+    int  selected_layer;
+    int  selected_crig_ik;
+    bool show_mask_preview;
     bool reset_cam_req;
     bool frame_sel_req;
     bool import_model_req;

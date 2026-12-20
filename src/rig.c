@@ -176,6 +176,7 @@ BonePose *pose_clone(const BonePose *src) {
     if (!p) return NULL;
     memcpy(p->local_pos_delta, src->local_pos_delta, sizeof(p->local_pos_delta));
     memcpy(p->local_rot_delta, src->local_rot_delta, sizeof(p->local_rot_delta));
+    memcpy(p->local_scale, src->local_scale, sizeof(p->local_scale));
     memcpy(p->ik_target_obj, src->ik_target_obj, sizeof(p->ik_target_obj));
     memcpy(p->ik_chain_len, src->ik_chain_len, sizeof(p->ik_chain_len));
     memcpy(p->bone_model, src->bone_model, sizeof(p->bone_model));
@@ -213,6 +214,7 @@ void pose_reset(BonePose *pose) {
     for (int i = 0; i < MAX_BONES; i++) {
         pose->local_pos_delta[i] = v3(0, 0, 0);
         pose->local_rot_delta[i] = q_ident();
+        pose->local_scale[i] = v3(1, 1, 1);
         pose->ik_target_obj[i] = -1;
         pose->ik_chain_len[i] = 3;
     }
@@ -243,7 +245,10 @@ void pose_compute_matrices(const Skeleton *skel, BonePose *pose) {
             const Bone *b = &skel->bones[i];
             Vec3 pos = v3_add(b->rest_pos, pose->local_pos_delta[i]);
             Quat rot = q_norm(q_mul(b->rest_rot, pose->local_rot_delta[i]));
-            Mat4 local = m4_mul(m4_translate(pos), m4_mul(q_to_mat4(rot), m4_scale(b->rest_scale)));
+            Vec3 scl = v3(b->rest_scale.x * pose->local_scale[i].x,
+                          b->rest_scale.y * pose->local_scale[i].y,
+                          b->rest_scale.z * pose->local_scale[i].z);
+            Mat4 local = m4_mul(m4_translate(pos), m4_mul(q_to_mat4(rot), m4_scale(scl)));
 
             if (par >= 0 && par < skel->count) {
                 pose->bone_model[i] = m4_mul(pose->bone_model[par], local);
@@ -910,8 +915,9 @@ static void draw_joint_diamond(Vec3 c, float r, float cr, float cg, float cb) {
     glEnd();
 }
 
-void rig_draw_bones(const Skeleton *skel, const BonePose *pose, Mat4 obj_world,
-                    int selected_bone, int hover_bone, int ik_chain_len) {
+void rig_draw_bones_masked(const Skeleton *skel, const BonePose *pose, Mat4 obj_world,
+                           int selected_bone, int hover_bone, int ik_chain_len,
+                           const float *opt_mask_weights) {
     if (!skel || !pose || skel->count <= 0) return;
 
     Vec3 wpos[MAX_BONES];
@@ -942,7 +948,13 @@ void rig_draw_bones(const Skeleton *skel, const BonePose *pose, Mat4 obj_world,
             bool ikc = in_ik[par] && (in_ik[i] || i == selected_bone);
             if (sel)      draw_octa_bone(wpos[par], wpos[i], 0.055f, 1.0f, 0.58f, 0.15f);
             else if (ikc) draw_octa_bone(wpos[par], wpos[i], 0.05f,  0.85f, 0.38f, 0.98f);
-            else          draw_octa_bone(wpos[par], wpos[i], 0.045f, 0.25f, 0.85f, 0.98f);
+            else if (opt_mask_weights) {
+                float mw = opt_mask_weights[i];
+                if (mw > 0.01f) draw_octa_bone(wpos[par], wpos[i], 0.050f, 0.22f, 0.96f, 0.55f);
+                else            draw_octa_bone(wpos[par], wpos[i], 0.038f, 0.22f, 0.32f, 0.42f);
+            } else {
+                draw_octa_bone(wpos[par], wpos[i], 0.045f, 0.25f, 0.85f, 0.98f);
+            }
         }
     }
 
@@ -955,6 +967,8 @@ void rig_draw_bones(const Skeleton *skel, const BonePose *pose, Mat4 obj_world,
             draw_joint_diamond(wpos[i], 0.048f, 0.20f, 1.0f, 0.55f);
         } else if (in_ik[i]) {
             draw_joint_diamond(wpos[i], 0.042f, 0.90f, 0.42f, 0.98f);
+        } else if (opt_mask_weights && opt_mask_weights[i] > 0.01f) {
+            draw_joint_diamond(wpos[i], 0.042f, 0.22f, 0.98f, 0.58f);
         } else {
             draw_joint_diamond(wpos[i], 0.036f, 0.35f, 0.92f, 1.0f);
         }
@@ -962,6 +976,11 @@ void rig_draw_bones(const Skeleton *skel, const BonePose *pose, Mat4 obj_world,
 
     glDisable(GL_BLEND);
     glEnable(GL_DEPTH_TEST);
+}
+
+void rig_draw_bones(const Skeleton *skel, const BonePose *pose, Mat4 obj_world,
+                    int selected_bone, int hover_bone, int ik_chain_len) {
+    rig_draw_bones_masked(skel, pose, obj_world, selected_bone, hover_bone, ik_chain_len, NULL);
 }
 
 void rig_draw_ik_tether(Vec3 bone_wpos, Vec3 target_wpos) {

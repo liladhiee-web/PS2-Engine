@@ -1415,10 +1415,7 @@ void ui_draw_and_update(UIState *ui, Scene *scene, GizmoState *gizmo,
                     gik_on ? "GroundIK:ON" : "GroundIK:OFF", gik_on)) {
         obj->anim.disable_ground_ik = !obj->anim.disable_ground_ik;
         if (obj->anim.clip_idx >= 0 && obj->anim.clip_idx < sel_mesh->anims.count) {
-          anim_sample_clip_ex(&sel_mesh->anims.clips[obj->anim.clip_idx], skel,
-                              sel_mesh->norm_scale, obj->anim.time,
-                              !obj->anim.disable_hands, obj->pose);
-          scene_apply_ground_ik(scene, scene->selected, terrain, 0.0f);
+          scene_evaluate_character_pose(scene, scene->selected, terrain, 0.0f);
         }
       }
       if (ui_button(ui, ix + UI_RIGHT_W - 76, iy - 1, 64, 20, "+Anim...",
@@ -1457,10 +1454,7 @@ void ui_draw_and_update(UIState *ui, Scene *scene, GizmoState *gizmo,
         }
         if (clip_changed && obj->anim.clip_idx >= 0) {
           obj->anim.time = 0.0f;
-          anim_sample_clip_ex(&sel_mesh->anims.clips[obj->anim.clip_idx], skel,
-                              sel_mesh->norm_scale, 0.0f,
-                              !obj->anim.disable_hands, obj->pose);
-          scene_apply_ground_ik(scene, scene->selected, terrain, 0.0f);
+          scene_evaluate_character_pose(scene, scene->selected, terrain, 0.0f);
         }
         iy += 25;
 
@@ -1474,9 +1468,7 @@ void ui_draw_and_update(UIState *ui, Scene *scene, GizmoState *gizmo,
           if (ui_button(ui, ix + 68, iy, 46, 22, "Stop", false)) {
             obj->anim.playing = false;
             obj->anim.time = 0.0f;
-            anim_sample_clip_ex(ac, skel, sel_mesh->norm_scale, 0.0f,
-                                !obj->anim.disable_hands, obj->pose);
-            scene_apply_ground_ik(scene, scene->selected, terrain, 0.0f);
+            scene_evaluate_character_pose(scene, scene->selected, terrain, 0.0f);
           }
           if (ui_button(ui, ix + 118, iy, 46, 22,
                         obj->anim.loop ? "Loop" : "Once", obj->anim.loop)) {
@@ -1506,9 +1498,7 @@ void ui_draw_and_update(UIState *ui, Scene *scene, GizmoState *gizmo,
               if (frac > 1.0f)
                 frac = 1.0f;
               obj->anim.time = frac * ac->duration;
-              anim_sample_clip_ex(ac, skel, sel_mesh->norm_scale, obj->anim.time,
-                                  !obj->anim.disable_hands, obj->pose);
-              scene_apply_ground_ik(scene, scene->selected, terrain, 0.0f);
+              scene_evaluate_character_pose(scene, scene->selected, terrain, 0.0f);
             } else {
               ui->scrub_field_id = -1;
             }
@@ -1536,6 +1526,226 @@ void ui_draw_and_update(UIState *ui, Scene *scene, GizmoState *gizmo,
         draw_text(ui, ix + 10, iy, 0.58f, 0.62f, 0.68f,
                   "No clips yet. Click +Anim...");
         iy += 20;
+      }
+
+      /* --- ANIMATION LAYERS (LAYERED BLEND PER BONE) --- */
+      if (obj->anim_layers && ccnt > 0) {
+        AnimLayerStack *ls = obj->anim_layers;
+        iy += 4;
+        draw_rect(ix + 10, iy, UI_RIGHT_W - 22, 1, 0.24f, 0.26f, 0.32f, 1.0f);
+        iy += 6;
+        char al_hdr[48];
+        snprintf(al_hdr, sizeof(al_hdr), "LAYERS (%d)", ls->count);
+        draw_text(ui, ix + 10, iy + 2, 0.45f, 0.92f, 0.85f, al_hdr);
+        if (ui_button(ui, ix + 96, iy - 1, 68, 20,
+                      settings->show_mask_preview ? "MaskVis" : "MaskOff",
+                      settings->show_mask_preview)) {
+          settings->show_mask_preview = !settings->show_mask_preview;
+          if (settings->show_mask_preview) settings->show_bones = true;
+        }
+        if (ui_button(ui, ix + UI_RIGHT_W - 86, iy - 1, 74, 20, "+Layer", false)) {
+          char lnm[32];
+          snprintf(lnm, sizeof(lnm), "Layer_%d", ls->count);
+          int nli = anim_layer_add(ls, skel, lnm);
+          if (nli >= 0) {
+            settings->selected_layer = nli;
+            anim_layer_set_clip(ls, nli, (obj->anim.clip_idx >= 0) ? obj->anim.clip_idx : 0);
+            anim_layer_set_mask_preset(ls, nli, skel, BONE_MASK_UPPER_BODY);
+            scene_evaluate_character_pose(scene, scene->selected, terrain, 0.0f);
+          }
+        }
+        iy += 23;
+
+        if (ls->count > 0) {
+          if (settings->selected_layer < 0 || settings->selected_layer >= ls->count)
+            settings->selected_layer = 0;
+          int li = settings->selected_layer;
+          AnimLayer *cur_l = &ls->layers[li];
+
+          if (ui_button(ui, ix + 10, iy, 22, 20, "<", false)) {
+            settings->selected_layer = (li + ls->count - 1) % ls->count;
+            li = settings->selected_layer;
+            cur_l = &ls->layers[li];
+          }
+          char llbl[48];
+          snprintf(llbl, sizeof(llbl), "L%d:%.11s", li, cur_l->name);
+          draw_rect(ix + 34, iy, 108, 20, 0.13f, 0.14f, 0.18f, 1.0f);
+          draw_text(ui, ix + 39, iy + 3, 0.90f, 0.94f, 0.98f, llbl);
+          if (ui_button(ui, ix + 144, iy, 22, 20, ">", false)) {
+            settings->selected_layer = (li + 1) % ls->count;
+            li = settings->selected_layer;
+            cur_l = &ls->layers[li];
+          }
+          if (ui_button(ui, ix + 170, iy, 40, 20, cur_l->enabled ? "ON" : "OFF", cur_l->enabled)) {
+            cur_l->enabled = !cur_l->enabled;
+            scene_evaluate_character_pose(scene, scene->selected, terrain, 0.0f);
+          }
+          if (ui_button(ui, ix + 214, iy, UI_RIGHT_W - 226, 20, "Del", false)) {
+            anim_layer_remove(ls, li);
+            if (settings->selected_layer >= ls->count) settings->selected_layer = ls->count - 1;
+            scene_evaluate_character_pose(scene, scene->selected, terrain, 0.0f);
+          } else {
+            iy += 23;
+            char lc_lbl[48];
+            if (cur_l->clip_idx >= 0 && cur_l->clip_idx < ccnt) {
+              snprintf(lc_lbl, sizeof(lc_lbl), "Clip: %.12s", sel_mesh->anims.clips[cur_l->clip_idx].name);
+            } else {
+              snprintf(lc_lbl, sizeof(lc_lbl), "Clip: None");
+            }
+            if (ui_button(ui, ix + 10, iy, 152, 20, lc_lbl, cur_l->clip_idx >= 0)) {
+              int nc = (cur_l->clip_idx + 1) % ccnt;
+              anim_layer_set_clip(ls, li, nc);
+              scene_evaluate_character_pose(scene, scene->selected, terrain, 0.0f);
+            }
+            if (ui_button(ui, ix + 166, iy, UI_RIGHT_W - 178, 20,
+                          cur_l->playing ? "Playing" : "Paused", cur_l->playing)) {
+              cur_l->playing = !cur_l->playing;
+            }
+            iy += 23;
+
+            char pm_lbl[48];
+            snprintf(pm_lbl, sizeof(pm_lbl), "Mask: %.11s", bone_mask_preset_name(cur_l->mask.preset));
+            if (ui_button(ui, ix + 10, iy, 146, 20, pm_lbl, true)) {
+              BoneMaskPreset nxt = (BoneMaskPreset)(((int)cur_l->mask.preset + 1) % BONE_MASK_CUSTOM);
+              anim_layer_set_mask_preset(ls, li, skel, nxt);
+              scene_evaluate_character_pose(scene, scene->selected, terrain, 0.0f);
+            }
+            if (ui_button(ui, ix + 160, iy, UI_RIGHT_W - 172, 20, "Sel+Ch Mask", false)) {
+              if (settings->selected_bone >= 0 && settings->selected_bone < skel->count) {
+                float nw = (cur_l->mask.weights[settings->selected_bone] > 0.5f) ? 0.0f : 1.0f;
+                anim_layer_set_bone_weight(ls, li, skel, settings->selected_bone, nw, true);
+                scene_evaluate_character_pose(scene, scene->selected, terrain, 0.0f);
+              }
+            }
+            iy += 23;
+
+            float prev_w = cur_l->weight;
+            ui_float_field(ui, scene, 410, ix + 10, iy, UI_RIGHT_W - 22, 20,
+                           "Blend Weight", 0.45f, 0.92f, 0.85f, &cur_l->weight, 0.01f, 0.0f, 1.0f);
+            if (fabsf(cur_l->weight - prev_w) > 1e-5f) {
+              scene_evaluate_character_pose(scene, scene->selected, terrain, 0.0f);
+            }
+            iy += 24;
+          }
+        }
+      }
+
+      /* --- CONTROL RIG & TWO-BONE IK --- */
+      if (obj->ctrl_rig) {
+        ControlRig *cr = obj->ctrl_rig;
+        iy += 4;
+        draw_rect(ix + 10, iy, UI_RIGHT_W - 22, 1, 0.24f, 0.26f, 0.32f, 1.0f);
+        iy += 6;
+        draw_text(ui, ix + 10, iy + 2, 0.98f, 0.72f, 0.38f, "CONTROL RIG");
+        if (ui_button(ui, ix + 106, iy - 1, 76, 20,
+                      cr->enabled ? "Rig:ON" : "Rig:OFF", cr->enabled)) {
+          cr->enabled = !cr->enabled;
+          scene_evaluate_character_pose(scene, scene->selected, terrain, 0.0f);
+        }
+        if (ui_button(ui, ix + UI_RIGHT_W - 82, iy - 1, 70, 20, "ResetAll", false)) {
+          control_rig_reset_all(cr);
+          scene_evaluate_character_pose(scene, scene->selected, terrain, 0.0f);
+        }
+        iy += 23;
+
+        /* Procedural bone nudges on selected bone + reset bone */
+        if (settings->selected_bone >= 0 && settings->selected_bone < skel->count) {
+          int sb = settings->selected_bone;
+          Quat add15 = q_ident();
+          bool nudge = false;
+          if (ui_button(ui, ix + 10, iy, 46, 20, "Pitch+", false)) {
+            add15 = q_from_axis_angle(v3(1, 0, 0), DEG2RAD(15.0f)); nudge = true;
+          }
+          if (ui_button(ui, ix + 60, iy, 46, 20, "Yaw+", false)) {
+            add15 = q_from_axis_angle(v3(0, 1, 0), DEG2RAD(15.0f)); nudge = true;
+          }
+          if (ui_button(ui, ix + 110, iy, 46, 20, "Roll+", false)) {
+            add15 = q_from_axis_angle(v3(0, 0, 1), DEG2RAD(15.0f)); nudge = true;
+          }
+          if (ui_button(ui, ix + 160, iy, UI_RIGHT_W - 172, 20, "ResetBone",
+                        cr->bones[sb].active)) {
+            control_rig_reset_bone(cr, sb);
+            scene_evaluate_character_pose(scene, scene->selected, terrain, 0.0f);
+          }
+          if (nudge) {
+            Quat cur_r = cr->bones[sb].has_rot ? cr->bones[sb].rot_value : q_ident();
+            control_rig_set_bone_rotation(cr, skel, sb, CRIG_SPACE_LOCAL, true,
+                                          q_norm(q_mul(cur_r, add15)), 1.0f);
+            scene_evaluate_character_pose(scene, scene->selected, terrain, 0.0f);
+          }
+          iy += 23;
+        }
+
+        if (ui_button(ui, ix + 10, iy, 120, 20, "+2B IK (Sel Bone)", false)) {
+          if (settings->selected_bone >= 0 && settings->selected_bone < skel->count) {
+            int char_idx = scene->selected;
+            Mat4 obj_w = scene_world_matrix(scene, char_idx);
+            pose_compute_matrices(skel, obj->pose);
+            Vec3 comp_pos = v3(obj->pose->bone_model[settings->selected_bone].m[12],
+                               obj->pose->bone_model[settings->selected_bone].m[13],
+                               obj->pose->bone_model[settings->selected_bone].m[14]);
+            int iki = control_rig_add_ik_chain(cr, skel, skel->bones[settings->selected_bone].name,
+                                               -1, -1, settings->selected_bone);
+            if (iki >= 0) {
+              Vec3 wpos = m4_mul_point(obj_w, comp_pos);
+              control_rig_set_ik_target(cr, iki, CRIG_SPACE_WORLD, wpos, NULL, v3(0, 0, -1), false, 1.0f);
+              settings->selected_crig_ik = iki;
+              scene_evaluate_character_pose(scene, char_idx, terrain, 0.0f);
+            }
+          }
+        }
+        if (cr->ik_count > 0) {
+          if (settings->selected_crig_ik < 0 || settings->selected_crig_ik >= cr->ik_count)
+            settings->selected_crig_ik = 0;
+          int ki = settings->selected_crig_ik;
+          if (ui_button(ui, ix + 134, iy, 64, 20, "PinTgt", cr->ik[ki].scene_target_obj >= 0)) {
+            int char_idx = scene->selected;
+            Mat4 obj_w = scene_world_matrix(scene, char_idx);
+            pose_compute_matrices(skel, obj->pose);
+            Mat4 bw = m4_mul(obj_w, obj->pose->bone_model[cr->ik[ki].eff_bone]);
+            char knm[48];
+            snprintf(knm, sizeof(knm), "IK2B_%.30s", cr->ik[ki].name);
+            int hi = scene_add(scene, SHAPE_SPHERE, knm, -1);
+            if (hi >= 0) {
+              scene->objs[hi].pos = v3(bw.m[12], bw.m[13], bw.m[14]);
+              scene->objs[hi].scale = v3(0.18f, 0.18f, 0.18f);
+              scene->objs[hi].color[0] = 0.98f;
+              scene->objs[hi].color[1] = 0.65f;
+              scene->objs[hi].color[2] = 0.18f;
+              cr->ik[ki].scene_target_obj = hi;
+              cr->ik[ki].space = CRIG_SPACE_WORLD;
+              scene->selected = hi;
+              gizmo->mode = GIZMO_TRANSLATE;
+              terrain->tool_active = false;
+            }
+          }
+          if (ui_button(ui, ix + 202, iy, UI_RIGHT_W - 214, 20, "DelIK", false)) {
+            control_rig_remove_ik(cr, ki);
+            if (settings->selected_crig_ik >= cr->ik_count) settings->selected_crig_ik = cr->ik_count - 1;
+            scene_evaluate_character_pose(scene, scene->selected, terrain, 0.0f);
+          }
+          iy += 23;
+          if (cr->ik_count > 0) {
+            ki = (settings->selected_crig_ik >= 0 && settings->selected_crig_ik < cr->ik_count)
+                 ? settings->selected_crig_ik : 0;
+            float pw = cr->ik[ki].weight;
+            char ik_lbl[40];
+            snprintf(ik_lbl, sizeof(ik_lbl), "IK %s W", cr->ik[ki].name);
+            ui_float_field(ui, scene, 421, ix + 10, iy, UI_RIGHT_W - 86, 20,
+                           ik_lbl, 0.98f, 0.72f, 0.38f, &cr->ik[ki].weight, 0.01f, 0.0f, 1.0f);
+            if (fabsf(cr->ik[ki].weight - pw) > 1e-5f) {
+              scene_evaluate_character_pose(scene, scene->selected, terrain, 0.0f);
+            }
+            if (ui_button(ui, ix + UI_RIGHT_W - 72, iy, 60, 20,
+                          cr->ik[ki].enabled ? "IK:ON" : "IK:OFF", cr->ik[ki].enabled)) {
+              cr->ik[ki].enabled = !cr->ik[ki].enabled;
+              scene_evaluate_character_pose(scene, scene->selected, terrain, 0.0f);
+            }
+            iy += 23;
+          }
+        } else {
+          iy += 23;
+        }
       }
 
       /* --- VIDEO TO ANIMATION (GVHMR COLAB + FIREBASE) --- */

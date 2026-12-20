@@ -14,6 +14,8 @@ static void snapshot_free(ProjectSnapshot *s) {
             free(s->objs[i].rot_delta);
             free(s->objs[i].ik_target_obj);
             free(s->objs[i].ik_chain_len);
+            anim_layer_stack_free(s->objs[i].anim_layers);
+            control_rig_free(s->objs[i].ctrl_rig);
         }
         free(s->objs);
         s->objs = NULL;
@@ -66,6 +68,10 @@ static bool snapshot_capture(ProjectSnapshot *out, uint64_t id,
             const SceneObject *src = &scene->objs[i];
             out->objs[i].obj = *src;
             out->objs[i].obj.pose = NULL;
+            out->objs[i].obj.anim_layers = NULL;
+            out->objs[i].obj.ctrl_rig = NULL;
+            out->objs[i].anim_layers = src->anim_layers ? anim_layer_stack_clone(src->anim_layers) : NULL;
+            out->objs[i].ctrl_rig = src->ctrl_rig ? control_rig_clone(src->ctrl_rig) : NULL;
             if (src->pose) {
                 const Mesh *m = mesh_resolve(src->shape, src->custom_mesh_id);
                 int bcnt = (m && m->skel) ? m->skel->count : 0;
@@ -136,6 +142,14 @@ static bool snapshot_matches_live(const ProjectSnapshot *s, const Scene *scene,
             if (memcmp(s->objs[i].ik_chain_len, b->pose->ik_chain_len, (size_t)bcnt * sizeof(int)) != 0)
                 return false;
         }
+        if ((s->objs[i].anim_layers == NULL) != (b->anim_layers == NULL)) return false;
+        if (s->objs[i].anim_layers && b->anim_layers &&
+            memcmp(s->objs[i].anim_layers, b->anim_layers, sizeof(AnimLayerStack)) != 0)
+            return false;
+        if ((s->objs[i].ctrl_rig == NULL) != (b->ctrl_rig == NULL)) return false;
+        if (s->objs[i].ctrl_rig && b->ctrl_rig &&
+            memcmp(s->objs[i].ctrl_rig, b->ctrl_rig, sizeof(ControlRig)) != 0)
+            return false;
     }
     return true;
 }
@@ -152,9 +166,19 @@ static void snapshot_restore(const ProjectSnapshot *s, Scene *scene, Terrain *te
         AnimPlayer saved_anim = s->objs[i].obj.anim;
         scene->objs[i] = s->objs[i].obj;
         scene->objs[i].pose = NULL;
+        scene->objs[i].anim_layers = NULL;
+        scene->objs[i].ctrl_rig = NULL;
         scene_sync_object_pose(&scene->objs[i]);
         scene->objs[i].anim = saved_anim;
         scene->objs[i].anim.playing = false;
+        if (s->objs[i].anim_layers) {
+            anim_layer_stack_free(scene->objs[i].anim_layers);
+            scene->objs[i].anim_layers = anim_layer_stack_clone(s->objs[i].anim_layers);
+        }
+        if (s->objs[i].ctrl_rig) {
+            control_rig_free(scene->objs[i].ctrl_rig);
+            scene->objs[i].ctrl_rig = control_rig_clone(s->objs[i].ctrl_rig);
+        }
         if (scene->objs[i].pose && s->objs[i].pose_bone_count > 0) {
             const Mesh *m = mesh_resolve(scene->objs[i].shape, scene->objs[i].custom_mesh_id);
             int bcnt = (m && m->skel) ? m->skel->count : 0;

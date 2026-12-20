@@ -251,9 +251,18 @@ void anim_clear_hand_pose(const Skeleton *skel, BonePose *pose) {
     pose_compute_matrices(skel, pose);
 }
 
-void anim_sample_clip_ex(const AnimClip *clip, const Skeleton *skel, float norm_scale,
-                         float time, bool enable_hands, BonePose *pose) {
-    if (!clip || !skel || !pose) return;
+void anim_sample_clip_to_arrays(const AnimClip *clip, const Skeleton *skel, float norm_scale,
+                                float time, bool enable_hands,
+                                Vec3 out_pos[MAX_BONES], Quat out_rot[MAX_BONES],
+                                Vec3 out_scale[MAX_BONES], bool out_touched[MAX_BONES]) {
+    if (!skel || !out_pos || !out_rot || !out_scale || !out_touched) return;
+    for (int i = 0; i < skel->count && i < MAX_BONES; i++) {
+        out_pos[i] = v3(0, 0, 0);
+        out_rot[i] = q_ident();
+        out_scale[i] = v3(1, 1, 1);
+        out_touched[i] = false;
+    }
+    if (!clip) return;
 
     float t = time;
     if (clip->duration > 0.0f) {
@@ -269,8 +278,10 @@ void anim_sample_clip_ex(const AnimClip *clip, const Skeleton *skel, float norm_
         if (bi < 0 || bi >= skel->count) continue;
         const Bone *b = &skel->bones[bi];
         if (!enable_hands && anim_is_finger_bone(b->name)) {
-            pose->local_pos_delta[bi] = v3(0, 0, 0);
-            pose->local_rot_delta[bi] = q_ident();
+            out_pos[bi] = v3(0, 0, 0);
+            out_rot[bi] = q_ident();
+            out_scale[bi] = v3(1, 1, 1);
+            out_touched[bi] = true;
             continue;
         }
 
@@ -281,7 +292,7 @@ void anim_sample_clip_ex(const AnimClip *clip, const Skeleton *skel, float norm_
                 ? tr->pos_vals[0]
                 : v3_lerp(tr->pos_vals[idx], tr->pos_vals[idx + 1], alpha);
             if (tr->raw_local_delta) {
-                pose->local_pos_delta[bi] = v_anim;
+                out_pos[bi] = v_anim;
             } else {
                 Vec3 ref = tr->has_src_rest ? tr->src_rest_pos : b->rest_pos;
                 Vec3 d = v3_sub(v_anim, ref);
@@ -289,8 +300,9 @@ void anim_sample_clip_ex(const AnimClip *clip, const Skeleton *skel, float norm_
                 if (tr->has_src_rest && fabsf(tr->src_rest_pos.y) > 5.0f && fabsf(b->rest_pos.y) > 0.05f && nscale == 1.0f) {
                     tscale = fabsf(b->rest_pos.y / tr->src_rest_pos.y);
                 }
-                pose->local_pos_delta[bi] = v3_scale(d, tscale);
+                out_pos[bi] = v3_scale(d, tscale);
             }
+            out_touched[bi] = true;
         }
 
         if (tr->rot_count > 0 && tr->rot_times && tr->rot_vals) {
@@ -301,14 +313,48 @@ void anim_sample_clip_ex(const AnimClip *clip, const Skeleton *skel, float norm_
                 : anim_q_slerp(tr->rot_vals[idx], tr->rot_vals[idx + 1], alpha);
 
             if (tr->has_src_rest) {
-                /* Delta in parent space applied around target bone rest_rot */
                 Quat delta_parent = q_mul(q_anim, q_conj(tr->src_rest_rot));
-                pose->local_rot_delta[bi] = q_norm(q_mul(q_conj(b->rest_rot),
-                                                         q_mul(delta_parent, b->rest_rot)));
+                out_rot[bi] = q_norm(q_mul(q_conj(b->rest_rot),
+                                           q_mul(delta_parent, b->rest_rot)));
             } else {
-                pose->local_rot_delta[bi] = q_norm(q_mul(q_conj(b->rest_rot), q_anim));
+                out_rot[bi] = q_norm(q_mul(q_conj(b->rest_rot), q_anim));
             }
+            out_touched[bi] = true;
         }
+
+        if (tr->scale_count > 0 && tr->scale_times && tr->scale_vals) {
+            float alpha = 0.0f;
+            int idx = find_key_index(tr->scale_times, tr->scale_count, t, &alpha);
+            Vec3 s_anim = (tr->scale_count == 1)
+                ? tr->scale_vals[0]
+                : v3_lerp(tr->scale_vals[idx], tr->scale_vals[idx + 1], alpha);
+            Vec3 ref_s = tr->has_src_rest ? tr->src_rest_scale : b->rest_scale;
+            out_scale[bi] = v3(
+                (fabsf(ref_s.x) > 1e-5f) ? (s_anim.x / ref_s.x) : s_anim.x,
+                (fabsf(ref_s.y) > 1e-5f) ? (s_anim.y / ref_s.y) : s_anim.y,
+                (fabsf(ref_s.z) > 1e-5f) ? (s_anim.z / ref_s.z) : s_anim.z
+            );
+            out_touched[bi] = true;
+        }
+    }
+}
+
+void anim_sample_clip_ex(const AnimClip *clip, const Skeleton *skel, float norm_scale,
+                         float time, bool enable_hands, BonePose *pose) {
+    if (!clip || !skel || !pose) return;
+
+    Vec3 spos[MAX_BONES];
+    Quat srot[MAX_BONES];
+    Vec3 sscl[MAX_BONES];
+    bool stouch[MAX_BONES];
+    anim_sample_clip_to_arrays(clip, skel, norm_scale, time, enable_hands,
+                               spos, srot, sscl, stouch);
+
+    for (int i = 0; i < skel->count && i < MAX_BONES; i++) {
+        if (!stouch[i]) continue;
+        pose->local_pos_delta[i] = spos[i];
+        pose->local_rot_delta[i] = srot[i];
+        pose->local_scale[i] = sscl[i];
     }
 
     if (!enable_hands) {

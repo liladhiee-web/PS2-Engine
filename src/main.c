@@ -389,8 +389,31 @@ static void render_scene_3d(int vx, int vy_top, int vw, int vh, Mat4 view,
 
       if (is_rigged && (g_settings.show_bones || g_settings.pose_mode)) {
         pose_compute_matrices(sel_m->skel, sel->pose);
-        rig_draw_bones(sel_m->skel, sel->pose, model, g_settings.selected_bone,
-                       g_settings.hover_bone, g_settings.ik_chain_len);
+        const float *mask_w = NULL;
+        if (g_settings.show_mask_preview && sel->anim_layers &&
+            g_settings.selected_layer >= 0 &&
+            g_settings.selected_layer < sel->anim_layers->count) {
+          mask_w = sel->anim_layers->layers[g_settings.selected_layer].mask.weights;
+        }
+        rig_draw_bones_masked(sel_m->skel, sel->pose, model, g_settings.selected_bone,
+                              g_settings.hover_bone, g_settings.ik_chain_len, mask_w);
+      }
+
+      /* Draw active Control Rig Two-Bone IK target tethers */
+      if (is_rigged && sel->ctrl_rig && sel->ctrl_rig->enabled) {
+        for (int k = 0; k < sel->ctrl_rig->ik_count; k++) {
+          const CRigTwoBoneIK *ik = &sel->ctrl_rig->ik[k];
+          if (!ik->enabled || ik->eff_bone < 0 || ik->eff_bone >= sel_m->skel->count) continue;
+          Mat4 bw = m4_mul(model, sel->pose->bone_model[ik->eff_bone]);
+          Vec3 tw = ik->target_pos;
+          if (ik->space == CRIG_SPACE_COMPONENT) tw = m4_mul_point(model, ik->target_pos);
+          else if (ik->space == CRIG_SPACE_LOCAL) {
+            int rpar = (ik->root_bone >= 0) ? sel_m->skel->bones[ik->root_bone].parent : -1;
+            Mat4 pm = (rpar >= 0) ? m4_mul(model, sel->pose->bone_model[rpar]) : model;
+            tw = m4_mul_point(pm, ik->target_pos);
+          }
+          rig_draw_ik_tether(v3(bw.m[12], bw.m[13], bw.m[14]), tw);
+        }
       }
 
       /* Draw active IK target tethers involving selected character or target object */

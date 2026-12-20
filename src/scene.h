@@ -3,6 +3,8 @@
 
 #include "math3d.h"
 #include "mesh.h"
+#include "anim_layers.h"
+#include "control_rig.h"
 
 #define MAX_SCENE_OBJECTS 256
 
@@ -21,6 +23,8 @@ typedef struct {
     int parent_bone; /* -1 for parent origin, >= 0 for parent's skeleton bone */
     BonePose *pose;
     AnimPlayer anim;
+    AnimLayerStack *anim_layers;
+    ControlRig *ctrl_rig;
 } SceneObject;
 
 typedef struct {
@@ -44,6 +48,7 @@ Mat4 scene_parent_world_matrix(const Scene *s, int idx);
 struct Terrain;
 void scene_update_ik_constraints(Scene *s);
 void scene_apply_ground_ik(const Scene *s, int obj_idx, const struct Terrain *t, float dt);
+void scene_evaluate_character_pose(const Scene *s, int obj_idx, const struct Terrain *t, float dt);
 void scene_update_animations(Scene *s, float dt);
 void scene_update_animations_ex(Scene *s, const struct Terrain *t, float dt);
 bool scene_any_anim_playing(const Scene *s);

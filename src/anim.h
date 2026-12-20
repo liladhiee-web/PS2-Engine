@@ -63,6 +63,10 @@ Quat anim_q_slerp(Quat a, Quat b, float t);
 int  anim_match_bone(const Skeleton *skel, const char *anim_bone_name);
 
 bool anim_is_finger_bone(const char *bone_name);
+void anim_sample_clip_to_arrays(const AnimClip *clip, const Skeleton *skel, float norm_scale,
+                                float time, bool enable_hands,
+                                Vec3 out_pos[MAX_BONES], Quat out_rot[MAX_BONES],
+                                Vec3 out_scale[MAX_BONES], bool out_touched[MAX_BONES]);
 void anim_sample_clip(const AnimClip *clip, const Skeleton *skel, float norm_scale,
                       float time, BonePose *pose);
 void anim_sample_clip_ex(const AnimClip *clip, const Skeleton *skel, float norm_scale,

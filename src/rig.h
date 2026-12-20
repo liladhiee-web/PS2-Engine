@@ -33,6 +33,7 @@ typedef struct {
 typedef struct {
     Vec3 local_pos_delta[MAX_BONES]; /* offset from rest_pos (for root move) */
     Quat local_rot_delta[MAX_BONES]; /* multiplied after rest_rot */
+    Vec3 local_scale[MAX_BONES];     /* multiplier on rest_scale (default 1,1,1) */
     int  ik_target_obj[MAX_BONES];   /* -1 if none, else SceneObject index */
     int  ik_chain_len[MAX_BONES];    /* per-pin IK chain length */
     Mat4 bone_model[MAX_BONES];      /* object-space pose transform of each bone */
@@ -93,6 +94,9 @@ void rig_draw_skinned_mesh(const struct Mesh *m, BonePose *pose,
 /* Bone visualization & picking */
 void rig_draw_bones(const Skeleton *skel, const BonePose *pose, Mat4 obj_world,
                     int selected_bone, int hover_bone, int ik_chain_len);
+void rig_draw_bones_masked(const Skeleton *skel, const BonePose *pose, Mat4 obj_world,
+                           int selected_bone, int hover_bone, int ik_chain_len,
+                           const float *opt_mask_weights);
 void rig_draw_ik_tether(Vec3 bone_wpos, Vec3 target_wpos);
 int  rig_pick_bone(const Skeleton *skel, const BonePose *pose, Mat4 obj_world,
                    float mx, float my, float vp_x, float vp_y, float vp_w, float vp_h,

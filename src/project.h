@@ -14,6 +14,8 @@ typedef struct {
     Quat *rot_delta;
     int  *ik_target_obj;
     int  *ik_chain_len;
+    AnimLayerStack *anim_layers;
+    ControlRig     *ctrl_rig;
 } SnapObj;
 
 typedef struct {

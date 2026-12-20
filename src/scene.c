@@ -50,9 +50,19 @@ void scene_sync_object_pose(SceneObject *o) {
         pose_free(o->pose);
         o->pose = NULL;
     }
+    if (o->anim_layers) {
+        anim_layer_stack_free(o->anim_layers);
+        o->anim_layers = NULL;
+    }
+    if (o->ctrl_rig) {
+        control_rig_free(o->ctrl_rig);
+        o->ctrl_rig = NULL;
+    }
     const Mesh *m = mesh_resolve(o->shape, o->custom_mesh_id);
     if (m && m->skel && m->skel->count > 0) {
         o->pose = pose_create(m->skel);
+        o->anim_layers = anim_layer_stack_create();
+        o->ctrl_rig = control_rig_create();
         o->anim.clip_idx = (m->anims.count > 0) ? 0 : -1;
         o->anim.playing = false;
         o->anim.time = 0.0f;
@@ -69,6 +79,14 @@ void scene_free(Scene *s) {
         if (s->objs[i].pose) {
             pose_free(s->objs[i].pose);
             s->objs[i].pose = NULL;
+        }
+        if (s->objs[i].anim_layers) {
+            anim_layer_stack_free(s->objs[i].anim_layers);
+            s->objs[i].anim_layers = NULL;
+        }
+        if (s->objs[i].ctrl_rig) {
+            control_rig_free(s->objs[i].ctrl_rig);
+            s->objs[i].ctrl_rig = NULL;
         }
     }
 }
@@ -172,6 +190,14 @@ void scene_delete(Scene *s, int idx) {
                 pose_free(s->objs[i].pose);
                 s->objs[i].pose = NULL;
             }
+            if (s->objs[i].anim_layers) {
+                anim_layer_stack_free(s->objs[i].anim_layers);
+                s->objs[i].anim_layers = NULL;
+            }
+            if (s->objs[i].ctrl_rig) {
+                control_rig_free(s->objs[i].ctrl_rig);
+                s->objs[i].ctrl_rig = NULL;
+            }
             remap[i] = -1;
         } else {
             remap[i] = new_count;
@@ -194,6 +220,14 @@ void scene_delete(Scene *s, int idx) {
                 }
             }
         }
+        if (s->objs[i].ctrl_rig) {
+            for (int k = 0; k < s->objs[i].ctrl_rig->ik_count; k++) {
+                int tgt = s->objs[i].ctrl_rig->ik[k].scene_target_obj;
+                if (tgt >= 0) {
+                    s->objs[i].ctrl_rig->ik[k].scene_target_obj = (tgt < s->count) ? remap[tgt] : -1;
+                }
+            }
+        }
     }
 
     if (s->selected >= 0 && s->selected < s->count) {
@@ -211,6 +245,8 @@ int scene_duplicate(Scene *s, int idx) {
     int new_idx = s->count++;
     s->objs[new_idx] = copy;
     s->objs[new_idx].pose = copy.pose ? pose_clone(copy.pose) : NULL;
+    s->objs[new_idx].anim_layers = copy.anim_layers ? anim_layer_stack_clone(copy.anim_layers) : NULL;
+    s->objs[new_idx].ctrl_rig = copy.ctrl_rig ? control_rig_clone(copy.ctrl_rig) : NULL;
     snprintf(s->objs[new_idx].name, sizeof(s->objs[new_idx].name),
              "%.38s_copy", copy.name);
     s->objs[new_idx].pos.x += 0.6f;
@@ -293,7 +329,9 @@ bool scene_any_anim_playing(const Scene *s) {
     if (!s) return false;
     for (int i = 0; i < s->count; i++) {
         const SceneObject *o = &s->objs[i];
-        if (o->pose && o->anim.playing && o->anim.clip_idx >= 0) return true;
+        if (!o->pose) continue;
+        if (o->anim.playing && o->anim.clip_idx >= 0) return true;
+        if (anim_layers_any_playing(o->anim_layers)) return true;
     }
     return false;
 }
@@ -317,44 +355,127 @@ void scene_apply_ground_ik(const Scene *s, int obj_idx, const struct Terrain *t,
                              scene_terrain_ground_sample, t);
 }
 
+static bool crig_has_active_controls(const ControlRig *cr) {
+    if (!cr || !cr->enabled) return false;
+    for (int k = 0; k < cr->ik_count; k++) {
+        if (cr->ik[k].enabled && cr->ik[k].weight > 1e-4f) return true;
+    }
+    for (int b = 0; b < MAX_BONES; b++) {
+        if (cr->bones[b].active && cr->bones[b].weight > 1e-4f) return true;
+    }
+    return false;
+}
+
+static void sync_crig_scene_ik_targets(const Scene *s, int obj_idx, ControlRig *cr) {
+    if (!s || !cr) return;
+    for (int k = 0; k < cr->ik_count; k++) {
+        int tgt = cr->ik[k].scene_target_obj;
+        if (tgt >= 0 && tgt < s->count && tgt != obj_idx && !scene_is_ancestor(s, obj_idx, tgt)) {
+            Mat4 tw = scene_world_matrix(s, tgt);
+            cr->ik[k].space = CRIG_SPACE_WORLD;
+            cr->ik[k].target_pos = v3(tw.m[12], tw.m[13], tw.m[14]);
+        }
+    }
+}
+
+void scene_evaluate_character_pose(const Scene *s, int obj_idx, const struct Terrain *t, float dt) {
+    if (!s || obj_idx < 0 || obj_idx >= s->count) return;
+    const SceneObject *o = &s->objs[obj_idx];
+    if (!o->pose) return;
+    const Mesh *m = mesh_resolve(o->shape, o->custom_mesh_id);
+    if (!m || !m->skel || m->skel->count <= 0) return;
+
+    anim_layers_evaluate(&m->anims, m->skel, m->norm_scale, &o->anim, o->anim_layers, o->pose);
+
+    Mat4 obj_world = scene_world_matrix(s, obj_idx);
+    bool run_crig_before = (o->ctrl_rig && o->ctrl_rig->enabled &&
+                            o->ctrl_rig->eval_order == CRIG_ORDER_BEFORE_GROUND_IK);
+
+    if (o->ctrl_rig) {
+        sync_crig_scene_ik_targets(s, obj_idx, o->ctrl_rig);
+    }
+    if (run_crig_before) {
+        control_rig_evaluate(o->ctrl_rig, m->skel, o->pose, obj_world);
+    }
+    if (!o->anim.disable_ground_ik) {
+        pose_solve_aaa_ground_ik(m->skel, o->pose, obj_world, m->bounds_min.y, dt,
+                                 scene_terrain_ground_sample, t);
+    }
+    if (!run_crig_before && o->ctrl_rig && o->ctrl_rig->enabled) {
+        control_rig_evaluate(o->ctrl_rig, m->skel, o->pose, obj_world);
+    }
+    o->pose->dirty = true;
+    pose_compute_matrices(m->skel, o->pose);
+}
+
+static bool has_enabled_layer_with_clip(const AnimLayerStack *st, int clip_count) {
+    if (!st) return false;
+    for (int i = 0; i < st->count; i++) {
+        const AnimLayer *l = &st->layers[i];
+        if (l->enabled && l->weight > 1e-4f && l->clip_idx >= 0 && l->clip_idx < clip_count) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void scene_update_animations_ex(Scene *s, const struct Terrain *t, float dt) {
     if (!s) return;
     for (int i = 0; i < s->count; i++) {
         SceneObject *o = &s->objs[i];
-        if (!o->pose || o->anim.clip_idx < 0) continue;
+        if (!o->pose) continue;
         const Mesh *m = mesh_resolve(o->shape, o->custom_mesh_id);
-        if (!m || !m->skel || o->anim.clip_idx >= m->anims.count) {
+        if (!m || !m->skel || m->skel->count <= 0) {
             o->anim.clip_idx = -1;
             o->anim.playing = false;
             continue;
         }
-        const AnimClip *clip = &m->anims.clips[o->anim.clip_idx];
-        if (!o->anim.playing) continue;
+        if (o->anim.clip_idx >= m->anims.count) {
+            o->anim.clip_idx = -1;
+            o->anim.playing = false;
+        }
+
+        bool base_playing = (o->anim.clip_idx >= 0 && o->anim.playing);
+        bool layer_playing = anim_layers_any_playing(o->anim_layers);
+        bool crig_live = crig_has_active_controls(o->ctrl_rig);
+        bool any_layer_clip = has_enabled_layer_with_clip(o->anim_layers, m->anims.count);
+        if (!base_playing && !layer_playing && !crig_live) continue;
 
         float spd = (o->anim.speed != 0.0f) ? o->anim.speed : 1.0f;
-        o->anim.time += dt * spd;
-        if (clip->duration > 1e-4f) {
-            if (o->anim.time > clip->duration) {
-                if (o->anim.loop) {
-                    o->anim.time = fmodf(o->anim.time, clip->duration);
-                } else {
-                    o->anim.time = clip->duration;
-                    o->anim.playing = false;
+        if (base_playing) {
+            const AnimClip *clip = &m->anims.clips[o->anim.clip_idx];
+            o->anim.time += dt * spd;
+            if (clip->duration > 1e-4f) {
+                if (o->anim.time > clip->duration) {
+                    if (o->anim.loop) {
+                        o->anim.time = fmodf(o->anim.time, clip->duration);
+                    } else {
+                        o->anim.time = clip->duration;
+                        o->anim.playing = false;
+                    }
+                } else if (o->anim.time < 0.0f) {
+                    if (o->anim.loop) {
+                        o->anim.time = clip->duration + fmodf(o->anim.time, clip->duration);
+                    } else {
+                        o->anim.time = 0.0f;
+                        o->anim.playing = false;
+                    }
                 }
-            } else if (o->anim.time < 0.0f) {
-                if (o->anim.loop) {
-                    o->anim.time = clip->duration + fmodf(o->anim.time, clip->duration);
-                } else {
-                    o->anim.time = 0.0f;
-                    o->anim.playing = false;
-                }
+            } else {
+                o->anim.time = 0.0f;
             }
-        } else {
-            o->anim.time = 0.0f;
         }
-        anim_sample_clip_ex(clip, m->skel, m->norm_scale, o->anim.time, !o->anim.disable_hands, o->pose);
-        if (!o->anim.disable_ground_ik) {
-            scene_apply_ground_ik(s, i, t, fabsf(dt * spd));
+        if (o->anim_layers) {
+            anim_layers_advance(o->anim_layers, &m->anims, dt);
+        }
+
+        if (base_playing || layer_playing || any_layer_clip || o->anim.clip_idx >= 0) {
+            scene_evaluate_character_pose(s, i, t, (base_playing || layer_playing) ? fabsf(dt * spd) : 0.0f);
+        } else if (crig_live && o->ctrl_rig) {
+            Mat4 obj_w = scene_world_matrix(s, i);
+            sync_crig_scene_ik_targets(s, i, o->ctrl_rig);
+            pose_reset(o->pose);
+            control_rig_evaluate(o->ctrl_rig, m->skel, o->pose, obj_w);
         }
     }
 }
